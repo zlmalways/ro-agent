@@ -50,7 +50,7 @@
 
 ## 开发入口
 
-- [架构与开发原则](AGENT.md)
+- [架构与开发原则](AGENTS.md#architecture)
 - [V5 设计基线](docs/superpowers/specs/2026-10-12-robot-agent-v5.md)
 - [独立阅读检查与本仓库适配](docs/superpowers/specs/2026-10-12-ro-agent-context.md)
 - [首期实施计划](docs/superpowers/plans/2026-10-12-robot-agent-v1.md)

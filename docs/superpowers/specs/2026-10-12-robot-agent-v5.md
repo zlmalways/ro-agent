@@ -168,7 +168,7 @@ readiness 中的技能和路点只能用于核实或收窄能力，不能扩大�
 | src/llm/base.py、openai_client.py | 已有大模型调用接口 | 具体提供方未定；不复制与机器人任务无关的旧业务 |
 | pyproject.toml、docker-compose.yml | Python 依赖及 PostgreSQL 基础 | 不因已有 pgvector 就认定新服务需要向量检索 |
 
-原参考仓库的文件存在性记录不用于判断 ro-agent 今天的文件。ro-agent 的开发约束见根目录 AGENTS.md/AGENT.md；协议提取来源见 protocol-provenance.md。实际登记、技能、提供方和正式配置仍需另行核实，README 示例不能证明生产配置；开发使用脱敏隔离输入，不擅用生产秘密联调。
+原参考仓库的文件存在性记录不用于判断 ro-agent 今天的文件。ro-agent 的开发约束见根目录 AGENTS.md；协议提取来源见 protocol-provenance.md。实际登记、技能、提供方和正式配置仍需另行核实，README 示例不能证明生产配置；开发使用脱敏隔离输入，不擅用生产秘密联调。
 
 ## 3 模块与建议代码位置
 
@@ -689,7 +689,7 @@ R3、R4、R14—R16 和新任务排队行为已确认，不再列为待定；Pos
 
 本稿只规定兼容接口和建议的新实现，不将旧源码全部视为新系统需求。未取得的部署登记或机器人端资料不能作为已读证据；本稿不能证明当前生产协议上报行为。
 
-本次 ro-agent 实际核对位置与完整性结果见[数据边界清单](../../data-configuration-boundaries.md)及[核对记录](../../data-configuration-review.md)。当前根目录 AGENT.md 的架构原则按第 1—8 条阅读，不沿用原仓库“第 8.1 节”定位。
+本次 ro-agent 实际核对位置与完整性结果见[数据边界清单](../../data-configuration-boundaries.md)及[核对记录](../../data-configuration-review.md)。现行架构原则见根目录 AGENTS.md 第 3 节的八条原则，不沿用原仓库“第 8.1 节”定位。
 
 文档验收要求：一个没有本次聊天上下文的读者，应能复述目标、确认事项和边界，指出代码位置、接口和唯一写入负责人，追踪一次正常任务及一次丢失反馈，明确哪些可开始实现、哪些受 B1—B8 限制，并指出 T01—T26、A01—A07 的实际证据要求。读懂文档不等于运行验收通过，正式开发前仍需用户评审内部技术方案。
 
@@ -737,7 +737,7 @@ V5 的主张是：**在保持 V4 同等需求、协议兼容和安全恢复约�
 
 ### 16.5 依据和对外讲解方式
 
-上述决定是对 [AGENT.md 架构开发原则](../../../AGENT.md) 的具体应用。理论依据为 [IEEE SWEBOK 的设计原则](https://ieeecs-media.computer.org/media/education/swebok/swebok-v4.pdf)（关注点分离、信息隐藏、接口与实现分离、耦合／内聚）、[Parnas 的模块划分论文](https://www.cs.lafayette.edu/~gexia/cs301/resources/parnas.html)（隐藏容易变化的决定）、[SEI ATAM](https://www.sei.cmu.edu/library/architecture-tradeoff-analysis-method-collection/)（从业务目标和具体场景分析权衡）及 [YAGNI](https://martinfowler.com/bliki/Yagni.html)（不提前实现推测能力，但保持可修改性）。这些依据支持评价方法，不替本项目提供通过结论。
+上述决定是对 [架构开发原则](../../../AGENTS.md#architecture) 的具体应用。理论依据为 [IEEE SWEBOK 的设计原则](https://ieeecs-media.computer.org/media/education/swebok/swebok-v4.pdf)（关注点分离、信息隐藏、接口与实现分离、耦合／内聚）、[Parnas 的模块划分论文](https://www.cs.lafayette.edu/~gexia/cs301/resources/parnas.html)（隐藏容易变化的决定）、[SEI ATAM](https://www.sei.cmu.edu/library/architecture-tradeoff-analysis-method-collection/)（从业务目标和具体场景分析权衡）及 [YAGNI](https://martinfowler.com/bliki/Yagni.html)（不提前实现推测能力，但保持可修改性）。这些依据支持评价方法，不替本项目提供通过结论。
 
 向别人介绍时可以说：“V5 让模型负责候选规划，让同一套代码负责检查和事实推进；TaskService 把指令与任务变更放在一次事务里，外部协议和供应商通过适配器隔离。它保留物理执行必要的未知与恢复证据，推迟未来协同算法。我们将用换模型、换传输、重复反馈和断线恢复场景验证这些边界，目前这是可检验的设计方案。”
 

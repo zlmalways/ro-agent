@@ -745,7 +745,7 @@ R3、R4、R10、R14–R16 和新任务排队行为均已确认。未定事项不
 - src/domains/tasks/planner.py、grounding.py、service.py：新计划不使用遗留机械臂动作、实际技能和路点来源；
 - src/domains/voice/asr.py、_doubao_asr.py、_qwen_asr.py：已有 ASR 选项与不能当作真实识别的 fake 分支；
 - pyproject.toml、docker-compose.yml：现有 FastAPI、Pydantic、asyncpg 与 PostgreSQL 依赖；
-- 原参考仓库的架构约定位于 AGENT.md 第 8.1 节。本项目合并前根目录 [AGENT.md](AGENT.md) 的第 1–8 条是 ro-agent 的原架构原则。现行原则见本文第 3 节，覆盖职责、信息隐藏、状态事实、适度抽象与场景验证。
+- 原参考仓库的架构约定位于 AGENT.md 第 8.1 节。本项目合并前根目录 AGENT.md 的第 1–8 条是 ro-agent 的原架构原则。现行原则见本文第 3 节，覆盖职责、信息隐藏、状态事实、适度抽象与场景验证。
 
 V5 设计稿在此说明旧协议的兼容要求和建议的新实现。旧源码中出现的行为须按已确认需求判断是否沿用。本文的项目工作约定和架构原则按开头及第 3 节执行。尚未取得的部署登记或机器人端资料不能作为已读证据，生产环境怎样上报仍须实际核实。
 
