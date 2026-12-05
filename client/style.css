@@ -131,7 +131,6 @@ nav a[aria-current=page] {
 }
 
 main {
-  max-width: 1300px;
   margin-left: 194px;
   padding: 32px clamp(18px, 4vw, 64px) 130px
 }
@@ -492,7 +491,7 @@ summary {
 .task-open span { overflow-wrap: anywhere; }
 .task-open small { white-space: normal; }
 .task-stop { flex: 0 0 auto; }
-body.chat-open main { max-width: 1500px; padding-top: 0; padding-bottom: 24px; }
+body.chat-open main { padding-top: 0; padding-bottom: 24px; }
 body.chat-open main > header, body.chat-open main > section:not(#conversation) { display: none; }
 #conversation { position: static; inset: auto; width: 100%; max-width: 100%; max-height: none; min-height: calc(100dvh - 24px); overflow: visible; margin: 0; border: 0; border-radius: 0; padding: 0; background: transparent; box-shadow: none; display: flex; flex-direction: column; }
 .conversation-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 83px; border-bottom: 1px solid var(--line); }
