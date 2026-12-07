@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Sequence
 
-from robot_agent.domain.models import ContextSnapshot, RobotAllocation, Task, TaskInput
+from robot_agent.domain.models import ContextSnapshot, Task, TaskInput
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ def select_single_candidate(task: TaskInput, candidates: Sequence[ContextSnapsho
 @dataclass(frozen=True)
 class AllocationResult:
     status: str
-    allocation: RobotAllocation | None = None
+    snapshot: ContextSnapshot | None = None
     reason_code: str = ""
 
 
@@ -57,23 +57,19 @@ def available_choice(task, candidates, allocations):
     return None, "EXECUTION_CAPACITY_BUSY" if occupied else "ROBOT_BUSY", True
 
 
-async def schedule(task: Task, candidates: Sequence[ContextSnapshot], tx, deployment_id: str) -> AllocationResult:
-    """Caller holds a short transaction lock through choosing and recording."""
+async def schedule(task: Task, candidates: Sequence[ContextSnapshot], tx) -> AllocationResult:
+    """Choose a robot. Only executable plans compete for dispatch order."""
     if any(snapshot.customer_id != task.customer_id for snapshot in candidates):
         return AllocationResult("blocked", reason_code="CANDIDATE_CUSTOMER_MISMATCH")
     allocations = await tx.allocations(task.customer_id)
-    own = await tx.task_allocation(task)
     snapshot, reason, waiting = available_choice(task, candidates, allocations)
     if snapshot is None:
-        return AllocationResult("waiting" if waiting else "blocked", own, reason)
-    if own is None:
+        return AllocationResult("waiting" if waiting else "blocked", reason_code=reason)
+    if task.plan and snapshot.robot_binding_id not in allocations:
         for prior in await tx.prior_waiters(task):
-            if prior.cancel_requested or prior.result_disputed or prior.advancement_stopped:
+            if not prior.plan or prior.cancel_requested or prior.result_disputed or prior.advancement_stopped:
                 continue
             choice, _, _ = available_choice(prior, candidates, allocations)
             if choice and choice.robot_binding_id == snapshot.robot_binding_id:
                 return AllocationResult("waiting", reason_code="QUEUE_ORDER")
-        own = await tx.claim_slot(deployment_id, task, snapshot)
-        if not isinstance(own, RobotAllocation):
-            raise RuntimeError("allocation store did not return its committed record")
-    return AllocationResult("assigned", own)
+    return AllocationResult("assigned", snapshot)

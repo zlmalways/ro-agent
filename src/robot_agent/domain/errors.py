@@ -44,6 +44,7 @@ MESSAGES = {
     "RESOURCE_VERSION_CHANGED": "计划所依据的资源已经变化。",
     "RESOURCE_EXPIRED": "本次执行所依据的机器人状态已过期。",
     "ROBOT_BINDING_UNAVAILABLE": "机器人绑定不可用。",
+    "ROBOT_ISOLATED": "机器人已被隔离，暂时无法分配任务。",
     "ROBOT_REPORT_INVALID": "机器人上报的状态格式不正确。",
     "RESOURCE_BINDING_DENIED": "无权使用这个机器人。",
     "AUTHORIZATION_DENY": "当前权限不允许执行这个任务。",
@@ -150,6 +151,10 @@ def execution_status(task):
     if task.result_disputed or any(command.evidence_conflict for command in task.commands):
         return "CONFLICT"
     started = [command for command in task.commands if command.dispatch_state not in {"PREPARED", "NOT_SENT"}]
+    confirmed = {command.step_id for command in started if command.outcome in {"SUCCEEDED", "FAILED"}}
+    if any(outcome == "RESULT_UNKNOWN" and step_id not in confirmed
+           for step_id, outcome in task.restart_step_outcomes.items()):
+        return "UNKNOWN"
     if any(command.outcome not in {"SUCCEEDED", "FAILED"} for command in started):
         return "UNKNOWN"
     if any(command.outcome == "FAILED" for command in started):

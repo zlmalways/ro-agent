@@ -15,6 +15,7 @@ const states = {
   PLANNING: '正在生成计划',
   NEEDS_CLARIFICATION: '需要澄清',
   WAITING_APPROVAL: '等待批准',
+  WAITING_START: '已占用，等待开始',
   READY: '等待执行',
   QUEUED: '正在排队',
   RUNNING: '执行中',
@@ -172,6 +173,7 @@ function normalComposerMessage(task) {
     RECEIVED:'任务已收到，等待生成计划',
     PLANNING:'正在生成计划，尚未下发动作',
     NEEDS_CLARIFICATION:'等待补充信息，请回答上方问题',
+    WAITING_START:'已占用机器人，可在舰队页面查看本次工作流',
     WAITING_APPROVAL:'计划等待批准，批准前不会执行',
     QUEUED:'任务正在排队，等待执行机会',
     READY:'计划已就绪，等待执行前检查'
@@ -184,6 +186,7 @@ function node(tag, text, className) {
   if (className) el.className = className;
   return el;
 }
+const workflows = createFleetWorkflows({request:api, refresh:() => loadRobot(), node});
 const board = createHomeBoard({
   request: () => api('/home-tasks'),
   openTask,
@@ -527,6 +530,7 @@ function resetIdentity() {
   fleetRequest++;
   fleetSelection = null;
   fleetView = null;
+  workflows.render(null, false);
   fleetLoading = false;
   fleetApprovalLoaded = fleetApprovalSaving = false;
   fleetApprovalFeedback = '';
@@ -653,12 +657,11 @@ function renderFleet(current, status) {
   if (detail) {
     const s = detail.snapshot;
     const readiness = current ? s?.readiness || {} : {};
-    const ready = value => value === true ? '已就绪' : value === false ? '未就绪' : '尚未确认';
+    const unknown = current && detail.robot.connected && s ? '等待有效上报' : '尚未确认';
+    const ready = value => value === true ? '已就绪' : value === false ? '未就绪' : unknown;
     const brain = readiness.brain_server_ready;
     const brainReady = brain === false ? false : brain === true && readiness.brain_engine != null ?
       readiness.brain_engine === 'ready' : undefined;
-    const history = detail.last_report || {};
-    const lastNames = history.waypoint_names?.value || [];
     const fields = [
       ['机器人编号', detail.robot.binding_id],
       [current ? '连接与登记' : '上次连接与登记（历史）', robotState(detail.robot)],
@@ -666,12 +669,12 @@ function renderFleet(current, status) {
       ['技能服务', ready(brainReady)],
       [current ? '可用航点' : '上次核实航点（历史）', Object.keys(s?.waypoints || {}).join('、') || '暂无已核实航点'],
       [current ? '可用技能' : '上次核实技能（历史）', Object.keys(s?.brain_skills || {}).join('、') || '暂无已核实技能'],
-      ['历史上报航点（不代表现在可用）', lastNames.join('、') || '暂无有效历史记录'],
       [current ? '平台登记地点' : '上次平台登记地点（历史）', Object.values(detail.environment?.entries || {}).join('、') || '暂无登记'],
       [current ? '平台登记技能' : '上次平台登记技能（历史）', Object.values(detail.capability?.entries || {}).join('、') || '暂无登记']
     ];
     for (const [label, value] of fields) $('robot-fields').append(node('dt', label), node('dd', value));
   }
+  workflows.render(page === 'robots' ? detail : null, current);
   $('robot-status').textContent = status;
   renderRobotApproval();
 }
@@ -683,9 +686,13 @@ function sameRobotRead(listed, detail) {
     JSON.stringify([...listed.issues].sort()) === JSON.stringify([...detail.issues].sort());
 }
 
-function loadRobotDetails(bindingId) {
-  // Read only. The caller decides when a complete view can be published.
-  return api('/robots/' + encodeURIComponent(bindingId));
+async function loadRobotDetails(bindingId) {
+  const url = '/robots/' + encodeURIComponent(bindingId);
+  if (page !== 'robots') return api(url);
+  const [detail, extra, availability] = await Promise.all([api(url), api(url + '/workflows')
+    .then(workflows => ({workflows}), error => ({workflowError:'工作流未能读取。' + error.message})),
+    api(url + '/workflow-availability').catch(error => ({available:false, reason:'占用状态未更新。' + error.message}))]);
+  return {...detail, ...extra, availability};
 }
 
 async function loadRobot(bindingId) {
@@ -746,6 +753,7 @@ function navigate() {
     if (a.hash === '#' + page) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
+  if (page !== 'robots') workflows.render(null, false);
   $('page-title').textContent = pages[page] || '任务对话';
   renderRobotApproval();
   $('notice').textContent = '';

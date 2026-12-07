@@ -168,9 +168,9 @@ async def test_a_fault_does_not_block_b_next_step_or_release_b(fleet, postgres_s
         assert (await service.get(USER, a.task_id)).reason_code == 'RESULT_UNKNOWN'
     elif fault == 'timeout':
         service.command_timeout_seconds = 60
-        await postgres_store.pool.execute("UPDATE ra_commands SET dispatch_started_at=clock_timestamp()-interval '5 minutes' WHERE task_id=$1", a.task_id)
+        sessions['A'].dispatch_started_at -= 300
         await service.expire_commands('test-deployment')
-        assert (await service.get(USER, a.task_id)).reason_code == 'RESULT_UNKNOWN'
+        assert (await service.get(USER, a.task_id)).reason_code == 'COMMAND_TIMEOUT'
     else:
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=a_command, state='succeeded'))
         await service.dispatch_next('test-deployment')

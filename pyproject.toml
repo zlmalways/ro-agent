@@ -23,7 +23,7 @@ voice-pcm = ["silero-vad==6.2.3", "torch==2.10.0"]
 where = ["src"]
 
 [tool.setuptools.data-files]
-"share/ro-agent/client" = ["client/index.html", "client/app.js", "client/style.css", "client/audio.js", "client/home.js", "client/deepleap-logo.png"]
+"share/ro-agent/client" = ["client/index.html", "client/app.js", "client/style.css", "client/audio.js", "client/home.js", "client/workflows.js", "client/deepleap-logo.png"]
 "share/ro-agent/db/migrations" = ["db/migrations/*.sql"]
 
 [tool.pytest.ini_options]

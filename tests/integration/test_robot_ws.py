@@ -14,7 +14,7 @@ from websockets.asyncio.client import connect
 
 from robot_agent.adapters.dlv0 import Dlv0Robot
 from robot_agent.api.robot_ws import router
-from robot_agent.domain.models import TrustedContext, TaskInput
+from robot_agent.domain.models import Command, Task, TrustedContext, TaskInput
 
 
 pytestmark = pytest.mark.integration
@@ -55,15 +55,127 @@ async def connect_session(robot, **extra):
 
 async def test_stale_connection_does_not_update(ws_robot, postgres_store):
     service, robot = ws_robot
-    old, frames = await connect_session(robot)
+    old, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
     await service.dispatch_next("test-deployment")
     command_id = frames[0]["cmd_id"]
     current, _ = await connect_session(robot, busy_cmd_id=command_id)
     await robot.handle(old, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
-    assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "NONE"
+    assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     await robot.handle(current, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
     assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "SUCCEEDED"
+
+
+async def test_cancel_checks_original_command_connection(ws_robot):
+    _, robot = ws_robot
+    old, old_frames = await connect_session(robot)
+    current, current_frames = await connect_session(robot)
+
+    def command(session):
+        return Command("stop-target", "task", "test-customer", "unit", "plan", "step",
+                       "test-binding", "move_to", {}, session.generation)
+
+    rejected = await robot.cancel(command(old))
+    assert not rejected.sent and not rejected.may_have_sent
+    assert old_frames == current_frames == []
+    assert (await robot.cancel(command(current))).sent
+    assert current_frames == [{"type": "cancel", "cmd_id": "stop-target"}]
+
+
+async def test_disconnect_between_selection_and_claim(ws_robot, postgres_store):
+    service, robot = ws_robot
+    session, _ = await connect_session(robot)
+    task = Task("disconnect-race", CONTEXT.customer_id, CONTEXT.actor_kind, CONTEXT.actor_id,
+                "move", state="RECEIVED", unit_id="race-unit")
+    async with postgres_store.unit_of_work(CONTEXT) as tx:
+        await tx.insert_task(task)
+
+    async with asyncio.timeout(10), postgres_store.pool.acquire() as blocker:
+        async with blocker.transaction():
+            # Candidate reads may finish; the task's final FOR UPDATE must wait.
+            await blocker.fetchval("SELECT task_id FROM ra_tasks WHERE task_id=$1 FOR SHARE", task.task_id)
+            scheduling = asyncio.create_task(service._schedule_task(task.task_id, postgres_store.deployment_id))
+            blocker_pid = blocker.get_server_pid()
+            while not await postgres_store.pool.fetchval("""
+                    SELECT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE $1::int = ANY(pg_blocking_pids(pid)) AND query LIKE '%ra_tasks%FOR UPDATE%')
+                    """, blocker_pid):
+                if scheduling.done():
+                    scheduling.result()
+                    pytest.fail("scheduler did not reach its final check")
+                await asyncio.sleep(0.01)
+            disconnect = asyncio.create_task(robot.unregister(session))
+            while robot.connected_robots(task.customer_id):
+                await asyncio.sleep(0.01)
+        assert await scheduling is None
+        await disconnect
+    async with postgres_store.system_unit_of_work() as tx:
+        result = await tx.load_task(task.task_id)
+        assert result.reason_code == "NO_ONLINE_ROBOT"
+        assert await tx.task_allocation(result) is None
+
+
+@pytest.mark.parametrize("reconnect_before_retry", [False, True])
+async def test_rejected_disconnect_write_retains_original_command(ws_robot, postgres_store, reconnect_before_retry):
+    service, robot = ws_robot
+    session, frames = await connect_session(robot, busy=False)
+    old = await submit_and_plan(service, CONTEXT, TaskInput("old", "web", "first", ""), "old")
+    await service.dispatch_next("test-deployment")
+    command, = frames
+    await postgres_store.pool.execute("""
+        CREATE FUNCTION test_refuse_disconnect() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN RAISE EXCEPTION 'TEST refused disconnect'; END $body$;
+        CREATE TRIGGER test_refuse_disconnect BEFORE UPDATE ON ra_tasks
+        FOR EACH ROW WHEN (NEW.reason_code='COMMAND_CONNECTION_LOST') EXECUTE FUNCTION test_refuse_disconnect();
+    """)
+    try:
+        await robot.unregister(session)
+        assert not robot.connected_robots(CONTEXT.customer_id)
+        assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == old.turn_id
+        await postgres_store.pool.execute("DROP TRIGGER test_refuse_disconnect ON ra_tasks")
+        if reconnect_before_retry:
+            await connect_session(robot, busy=False)
+        async with asyncio.timeout(5):
+            while (await service.get(CONTEXT, old.task_id)).state != "CANCELLED":
+                await asyncio.sleep(.02)
+        ended = await service.get(CONTEXT, old.task_id)
+        assert ended.interaction["can_message"] and not ended.interaction["can_resume_execution"]
+        assert [(c["command_id"], c["outcome"]) for c in ended.result_summary] == [
+            (command["cmd_id"], "RESULT_UNKNOWN")]
+        assert ended.allocation_robot_binding_id is None
+        if not reconnect_before_retry:
+            await connect_session(robot, busy=False)
+        new = await submit_and_plan(service, CONTEXT, TaskInput("new", "web", "next", ""), "new")
+        await service.dispatch_next("test-deployment")
+        await asyncio.wait_for(asyncio.gather(*robot.cleanup_jobs), 5)
+        assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == new.turn_id
+    finally:
+        await robot.close()
+
+
+async def test_late_disconnect_cleanup_cannot_release_new_allocation(ws_robot, postgres_store):
+    service, robot = ws_robot
+    old, _ = await connect_session(robot)
+
+    async def allocate(identifier):
+        task = Task(identifier, CONTEXT.customer_id, CONTEXT.actor_kind, CONTEXT.actor_id,
+                    "move", state="PLANNING", unit_id=identifier + "-unit")
+        snapshot = await service.resources.snapshot(CONTEXT, "test-binding")
+        async with postgres_store.system_unit_of_work() as tx:
+            await tx.insert_task(task)
+            await tx.claim_slot(postgres_store.deployment_id, task, snapshot)
+        return task
+
+    first = await allocate("old-turn")
+    await robot.unregister(old)
+    current, _ = await connect_session(robot)
+    second = await allocate("new-turn")
+    await service.on_robot_disconnected(old.binding, old.generation)
+    async with postgres_store.system_unit_of_work() as tx:
+        assert (await tx.load_task(first.task_id)).state == "CANCELLED"
+        assert await tx.task_allocation(first) is None
+        assert (await tx.load_task(second.task_id)).state == "PLANNING"
+        assert (await tx.task_allocation(second)).snapshot.generation == current.generation
 
 
 async def test_cross_customer_cmd_rejected(ws_robot, postgres_store):
@@ -161,7 +273,7 @@ async def test_connection_loss_without_receipt_does_not_repeat_or_start_next_tas
         headers = {"x-robot-token": "test-token"}
         async with connect(url, additional_headers=headers, proxy=None) as ws:
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["state"] == "ready"
-            await ws.send(json.dumps(HELLO))
+            await ws.send(json.dumps({**HELLO, "busy": False}))
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
             first = await submit_and_plan(service, CONTEXT, TaskInput("req1", "web", "first", ""), "first")
             second = await submit_and_plan(service, CONTEXT, TaskInput("req2", "web", "second", ""), "second")
@@ -170,7 +282,7 @@ async def test_connection_loss_without_receipt_does_not_repeat_or_start_next_tas
             assert command["skill"] == "move_to"
 
         async with asyncio.timeout(5):
-            while (await service.get(CONTEXT, first.task_id)).reason_code != "RESULT_UNKNOWN":
+            while (await service.get(CONTEXT, first.task_id)).reason_code != "COMMAND_CONNECTION_LOST":
                 await asyncio.sleep(0.01)
         async with connect(url, additional_headers=headers, proxy=None) as ws:
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["state"] == "ready"
@@ -178,12 +290,13 @@ async def test_connection_loss_without_receipt_does_not_repeat_or_start_next_tas
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
             await service.dispatch_next("test-deployment")
             current = await service.get(CONTEXT, first.task_id)
-            assert current.state == "BLOCKED" and current.reason_code == "RESULT_UNKNOWN"
+            assert current.state == "CANCELLED" and current.reason_code == "COMMAND_CONNECTION_LOST"
+            assert current.interaction["can_message"] and not current.interaction["can_resume_execution"]
             assert [(c["command_id"], c["outcome"]) for c in current.result_summary] == [
                 (command["cmd_id"], "RESULT_UNKNOWN")
             ]
             assert (await service.get(CONTEXT, second.task_id)).result_summary == ()
             assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 1
-            assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == first.task_id
+            assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard") == 0
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), timeout=0.1)

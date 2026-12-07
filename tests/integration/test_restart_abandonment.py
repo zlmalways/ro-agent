@@ -8,11 +8,53 @@ import pytest
 
 from robot_agent.domain.models import ChangeSet, RobotEvent, TaskInput, TrustedContext
 from robot_agent.runtime import Runtime
+from tests.fixtures.minimal import build_service
 from tests.fixtures.submission import submit_and_plan
 
 pytestmark = pytest.mark.integration
 USER = TrustedContext("test-customer", "user", "test-user")
 INPUT = TaskInput("restart", "web", "先去桌边，再拿杯子", "")
+
+
+@pytest.mark.parametrize(("approved", "expected"), [
+    (False, ["NOT_SENT"] * 3),
+    (True, ["SUCCEEDED", "RESULT_UNKNOWN", "NOT_SENT"]),
+])
+async def test_restart_with_empty_session_records_each_step(postgres_store, approved, expected):
+    def new_service():
+        service, robot, _ = build_service(policy_result="allow" if approved else "require_confirmation")
+        service.store = service.resources.store = postgres_store
+        return service, robot
+
+    old, robot = new_service()
+    old.planner.value["steps"].append(dict(step_id="s3", action="move_to",
+                                           args={"location": "test-table"}, depends_on=["s2"]))
+    task = await submit_and_plan(old, USER, INPUT, "old")
+    if approved:
+        await old.dispatch_next("test-deployment")
+        first, = robot.sent
+        await old.on_robot_event(RobotEvent("arrived", USER.customer_id, "test-binding", 1,
+                                           first.command_id, "succeeded"))
+        await old.dispatch_next("test-deployment")
+        assert [c.step_id for c in robot.sent] == ["s1", "s2"]
+    else:
+        assert task.state == "WAITING_APPROVAL"
+    fresh, after_restart = new_service()
+    for _ in range(2):
+        await fresh.recover("test-deployment")
+        await fresh.dispatch_next("test-deployment")
+    view = await fresh.get(USER, task.task_id)
+    assert view.state == "CANCELLED" and view.allocation_robot_binding_id is None
+    assert view.error["execution_status"] == ("UNKNOWN" if approved else "NOT_SENT")
+    notices = [m["content"] for m in view.messages if "重启时各步记录" in m["content"]]
+    assert len(notices) == 1
+    assert [line.split(" — ")[-1] for line in notices[0].splitlines()[1:]] == (
+        ["成功", "结果未知", "未执行"] if approved else ["未执行"] * 3)
+    async with postgres_store.system_unit_of_work() as tx:
+        ended = await tx.load_task(task.turn_id)
+        assert [ended.restart_step_outcomes[s.step_id] for s in ended.plan.steps] == expected
+        assert [c.step_id for c in ended.commands] == (["s1"] if approved else [])
+    assert after_restart.sent == []
 
 
 @pytest.mark.parametrize("state", ["RECEIVED", "QUEUED", "PLANNING", "READY", "NEEDS_CLARIFICATION",
@@ -49,7 +91,7 @@ async def test_restart_preserves_already_ended_task(persisted_service, postgres_
         task = await tx.load_task(view.task_id)
         task = replace(task, state=state, reason_code="ORIGINAL", version=task.version + 1)
         await tx.apply_changes(ChangeSet(task))
-        await tx.release_allocation(await tx.task_allocation(task))
+        assert await tx.task_allocation(task) is None
     before = await service.get(USER, view.task_id)
     await service.recover("test-deployment")
     assert await service.get(USER, view.task_id) == before
@@ -65,8 +107,9 @@ async def test_old_receipt_only_updates_history_and_never_releases_new_task(pers
     ended = await service.get(USER, old.task_id)
     assert ended.state == "CANCELLED" and ended.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     new = await submit_and_plan(service, USER, INPUT, "new")
-    assert new.allocation_robot_binding_id == "test-binding"
+    assert new.state == "READY" and new.allocation_robot_binding_id is None
     await service.dispatch_next("test-deployment")
+    assert (await service.get(USER, new.task_id)).allocation_robot_binding_id == "test-binding"
     assert len(robot.sent) == 2
     async def feedback(key, state):
         await service.on_robot_event(RobotEvent(key, USER.customer_id, "test-binding", 1, command.command_id, state))
@@ -105,6 +148,8 @@ async def test_start_without_execution_also_ends_old_tasks(persisted_service):
 async def test_restart_commit_failure_rolls_back_and_runtime_never_starts(persisted_service, postgres_store):
     service, _ = persisted_service
     a = await submit_and_plan(service, USER, INPUT, "a")
+    await service.dispatch_next("test-deployment")
+    assert (await service.get(USER, a.task_id)).allocation_robot_binding_id == "test-binding"
     b = await service.submit(USER, INPUT, "b")
     before = [await service.get(USER, task.task_id) for task in (a, b)]
     await postgres_store.pool.execute("""
@@ -126,21 +171,23 @@ async def test_restart_commit_failure_rolls_back_and_runtime_never_starts(persis
         await runtime.close()
 
 
-@pytest.mark.parametrize("outcome", ["plan", "clarify", "unsupported", "invalid", "deny", "provider_error"])
+@pytest.mark.parametrize("outcome", ["plan", "reply", "unsupported", "invalid", "deny", "provider_error"])
 async def test_planning_commit_cleanup_does_not_swallow_results(persisted_service, postgres_store, outcome):
     from robot_agent.domain.models import CandidatePlan, DependencyUnavailable
     service, _ = persisted_service
     original_plan = service.planner.plan
-    async def planner(*args):
+    repairs = []
+    async def planner(conversation_id, snapshot, *, turn_id, repair=None):
+        repairs.append(repair)
         if outcome == "provider_error":
             raise DependencyUnavailable("PLANNER_UNAVAILABLE")
-        if outcome == "clarify":
-            return CandidatePlan.from_dict({"outcome": "clarify", "question": "去哪里？", "required_slots": ["location"]})
+        if outcome == "reply":
+            return CandidatePlan.from_dict({"outcome": "reply", "text": "去哪里？"})
         if outcome == "unsupported":
             return CandidatePlan.from_dict({"outcome": "unsupported", "reason": "unavailable"})
-        value = await original_plan(*args)
+        value = await original_plan(INPUT.text, [], snapshot)
         return replace(value, steps=()) if outcome == "invalid" else value
-    service.planner.plan = planner
+    service.planner.call_llm = planner
     if outcome == "deny":
         service.policy.result = "deny"
     view = await service.submit(USER, INPUT, "race")
@@ -170,10 +217,18 @@ async def test_planning_commit_cleanup_does_not_swallow_results(persisted_servic
         else:
             await asyncio.wait_for(pending, 3)
         result = await service.get(USER, view.task_id)
-        expected = {"plan": "READY", "clarify": "NEEDS_CLARIFICATION", "unsupported": "FAILED",
+        expected = {"plan": "READY", "reply": "REPLIED", "unsupported": "REPLIED",
                     "invalid": "FAILED", "deny": "FAILED", "provider_error": "BLOCKED"}
         assert result.state == expected[outcome]
         assert result.reason_code != "PLANNING_INTERRUPTED"
+        if outcome == "invalid":
+            assert result.reason_code == "PLANNER_REPAIR_FAILED"
+            assert len(repairs) == 2 and repairs[0] is None and repairs[1].feedback
+        elif outcome == "provider_error":
+            assert result.error["code"] == "PLANNER_UNAVAILABLE"
+            assert result.error["execution_status"] == "NOT_SENT"
+        elif outcome in {"reply", "unsupported"}:
+            assert result.messages[-1]["content"] == ("去哪里？" if outcome == "reply" else "unavailable")
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)

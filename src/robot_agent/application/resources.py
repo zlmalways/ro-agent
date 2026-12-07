@@ -1,22 +1,20 @@
 """Customer-owned, immutable capability and environment documents."""
 
 from datetime import datetime, timedelta, timezone
-import json
+from collections.abc import Callable
 import logging
 from uuid import uuid4
 
 from robot_agent.domain.models import ConflictError, ContextSnapshot, DependencyUnavailable, PlanError
 
+from robot_agent.domain.models import CandidatePlan, CandidateStep
+from robot_agent.domain.validation import ROBOT_ACTION_CATALOG, validate_plan
 from robot_agent.ports import ConnectedRobots
 from robot_agent.domain.models import RobotApprovalSettings, RobotDetail, RobotSummary
 from robot_agent.domain.robot_report import REPORT_FIELDS, RobotReportError, brain_skill_id, validate_report_value
 
 
-def _observations(binding):
-    try:
-        observations = json.loads(binding["observations"])
-    except json.JSONDecodeError:
-        raise RobotReportError("observations") from None
+def _validate_observations(observations):
     if not isinstance(observations, dict):
         raise RobotReportError("observations")
     for field, evidence in observations.items():
@@ -38,7 +36,6 @@ def _observations(binding):
         if field == "waypoint_names" and "reported_map" in evidence and evidence["reported_map"] is not None \
                 and not isinstance(evidence["reported_map"], str):
             raise RobotReportError(field + ".reported_map")
-    return observations
 
 
 def _waypoints_match_map(places, current_map):
@@ -50,12 +47,15 @@ def _waypoints_match_map(places, current_map):
 
 class Resources:
     def __init__(self, store, *, freshness_seconds, max_entries, use_reported_waypoints=False,
-                 connected_robots: ConnectedRobots | None = None, missing_credentials=frozenset()):
+                 connected_robots: ConnectedRobots | None = None, missing_credentials=frozenset(),
+                 reported_state: Callable[[str, str, int], dict] | None = None, max_plan_steps=None):
+        self.max_plan_steps = max_plan_steps
         self.store = store
         self.freshness_seconds = freshness_seconds
         self.max_entries = max_entries
         self.use_reported_waypoints = use_reported_waypoints
         self.connected_robots = connected_robots
+        self.reported_state = reported_state
         self.missing_credentials = frozenset(missing_credentials)
 
     @staticmethod
@@ -127,7 +127,9 @@ class Resources:
             try:
                 snapshot = await self.snapshot(context, binding_id)
             except DependencyUnavailable as exc:
-                if not isinstance(exc, RobotReportError) and str(exc) != "ROBOT_BINDING_UNAVAILABLE":
+                if not isinstance(exc, RobotReportError) and exc.reason not in {
+                    "ROBOT_BINDING_UNAVAILABLE", "ROBOT_DISABLED", "ROBOT_ISOLATED"
+                }:
                     raise
                 unavailable.append(exc)
                 continue
@@ -146,15 +148,20 @@ class Resources:
                 binding = await self._default_binding(tx, context)
             else:
                 binding = await tx.get_binding(context.customer_id, binding_id)
-            if binding is None or not binding["enabled"] or binding["isolation_reason"]:
+            if binding is None:
                 raise DependencyUnavailable("ROBOT_BINDING_UNAVAILABLE")
+            if not binding["enabled"]:
+                raise DependencyUnavailable("ROBOT_DISABLED", source="resources")
+            if binding["isolation_reason"]:
+                raise DependencyUnavailable("ROBOT_ISOLATED", source="resources")
             environment = await tx.current_resource(context.customer_id, binding["binding_id"], "environment")
             capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
         return await self._snapshot(context, binding, environment, capability)
 
     async def _snapshot(self, context, binding, environment, capability):
-        observations = _observations(binding)
         generation = binding["connection_generation"]
+        observations = self.reported_state(context.customer_id, binding["binding_id"], generation) if self.reported_state else {}
+        _validate_observations(observations)
         now = datetime.now(timezone.utc)
 
         def fresh(field):
@@ -165,8 +172,6 @@ class Resources:
             return evidence.get("value") if 0 <= (now - instant).total_seconds() <= self.freshness_seconds else None
 
         connected = observations.get("connected", {}).get("value") is True
-        if self.connected_robots is not None:
-            connected = connected and self.connected_robots(context.customer_id).get(binding["binding_id"]) == generation
         declaration = observations.get("skills", {})
         skills = frozenset(declaration.get("value", ())) if connected and not binding["isolation_reason"] \
             and declaration.get("connection_generation") == generation else frozenset()
@@ -203,6 +208,44 @@ class Resources:
                                capability["entries"] if capability else {}, environment_labels, binding["version"],
                                min(deadlines) if deadlines else None,
                                captured_at=now.isoformat(), freshness_seconds=self.freshness_seconds)
+
+    async def workflow_snapshot(self, tx, context, binding):
+        environment = await tx.current_resource(context.customer_id, binding["binding_id"], "environment")
+        capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
+        return await self._snapshot(context, binding, environment, capability)
+
+    async def robot_workflows(self, context, binding_id):
+        async with self.store.system_unit_of_work() as tx:
+            if await tx.get_binding(context.customer_id, binding_id) is None:
+                raise PermissionError("RESOURCE_BINDING_DENIED")
+            return await tx.list_robot_workflows(context.customer_id, binding_id)
+
+    async def save_workflow(self, context, binding_id, workflow_id, name, steps, expected_version):
+        name = name.strip()
+        if not name or not steps:
+            raise PlanError("请填写方案名称并至少确认一个动作。")
+        if self.max_plan_steps is not None and len(steps) > self.max_plan_steps:
+            raise PlanError(f"工作流最多允许 {self.max_plan_steps} 步。")
+        async with self.store.system_unit_of_work() as tx:
+            binding = await tx.get_binding(context.customer_id, binding_id)
+            if binding is None:
+                raise PermissionError("RESOURCE_BINDING_DENIED")
+            online = self.connected_robots(context.customer_id) if self.connected_robots else {}
+            if (not binding["enabled"] or binding["isolation_reason"]
+                    or online.get(binding_id) != binding["connection_generation"]):
+                raise PlanError("当前无法核实这台机器人的可用动作，请刷新机器人资料。")
+            snapshot = await self.workflow_snapshot(tx, context, binding)
+            for index, step in enumerate(steps, 1):
+                action = step["action"]
+                target = CandidateStep(str(index), action, step["args"], ())
+                try:
+                    validate_plan(CandidatePlan("plan", (target,)), snapshot, ROBOT_ACTION_CATALOG)
+                except PlanError as exc:
+                    message = {"WAYPOINT_UNVERIFIED": "地点已不可用", "SKILL_UNVERIFIED": "技能已不可用",
+                               "ACTION_UNSUPPORTED": "动作不受该机器人支持"}.get(exc.reason, "动作参数无效")
+                    raise PlanError(f"第 {index} 步的{message}，请重新选择。") from None
+            return await tx.save_robot_workflow(context.customer_id, binding_id, workflow_id or str(uuid4()),
+                                                name, steps, expected_version)
 
     async def list_robots(self, context):
         async with self.store.system_unit_of_work() as tx:

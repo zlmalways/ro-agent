@@ -29,6 +29,21 @@ LIST_FIELDS = frozenset({"waypoint_names", "skills", "capabilities"})
 REPORT_FIELDS = BOOLEAN_FIELDS | COUNT_FIELDS | STRING_FIELDS | LIST_FIELDS | {"brain_skills"}
 
 
+def record_observations(observations, generation, frame, received_at):
+    previous_map = observations.get("map", {}).get("value")
+    map_name = frame.get("map", previous_map)
+    if map_name != previous_map and "waypoint_names" in observations:
+        # A map-only change invalidates the old list, even if the robot switches back.
+        observations["waypoint_names"]["reported_map"] = None
+    instant = received_at.isoformat()
+    for key, value in frame.items():
+        if key not in {"type", "robot_id"}:
+            evidence = {"value": value, "received_at": instant, "connection_generation": generation}
+            if key == "waypoint_names":
+                evidence["reported_map"] = map_name
+            observations[key] = evidence
+
+
 def brain_skill_id(value):
     return value.get("skill_id", value.get("id")) if isinstance(value, dict) else value
 

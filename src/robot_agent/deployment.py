@@ -20,7 +20,7 @@ from robot_agent.application.input_service import InputService
 from robot_agent.application.resources import Resources
 from robot_agent.application.task_service import TaskService
 from robot_agent.config import load_provider_config
-from robot_agent.domain.models import ActionCatalog
+from robot_agent.domain.validation import ROBOT_ACTION_CATALOG
 from robot_agent.logging_config import configure_application_logging
 from robot_agent.runtime import Runtime, RuntimeOwnership, SubmissionOrderQueue
 
@@ -161,6 +161,7 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
         pool = await asyncpg.create_pool(dsn, server_settings={"search_path": database.get("schema", "public")})
         runtime = None
         voice = None
+        robot = None
         try:
             store = PostgresStore(pool, deployment_id=deployment["id"])
             await store.migrate()
@@ -169,7 +170,7 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
                     await tx.provision_binding(row)
             resources = Resources(store, freshness_seconds=limits["freshness_seconds"],
                                   max_entries=limits["max_resource_entries"], use_reported_waypoints=use_reported_waypoints,
-                                  missing_credentials=missing_credentials)
+                                  missing_credentials=missing_credentials, max_plan_steps=limits["max_plan_steps"])
             planner = OpenAICompatiblePlanner(
                 load_provider_config(environment) if configuration.get("allow_external_calls") is True else None,
                 max_response_bytes=limits["provider_response_bytes"],
@@ -180,13 +181,14 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
                                      lock_path=deployment["lock_path"], advisory_key=deployment["advisory_key"],
                                      schema=database.get("schema", "public")) if enabled else None
             service = TaskService(store=store, planner=planner, robot=None, resources=resources, policy=policy,
-                                  catalog=ActionCatalog({"move_to": ("location",), "vla_skill": ("skill_id",)}),
+                                  catalog=ROBOT_ACTION_CATALOG,
                                   queue_policy=SubmissionOrderQueue(), ownership=owner,
                                   max_text_chars=limits["max_text_chars"], max_plan_steps=limits["max_plan_steps"],
                                   command_timeout_seconds=limits["command_timeout"])
             robot = Dlv0Robot(service=service, write_gate=owner, max_frame_bytes=limits["max_frame_bytes"])
             service.robot = robot
             resources.connected_robots = robot.connected_robots
+            resources.reported_state = robot.reported_state
             app.state.service, app.state.resources, app.state.robot = service, resources, robot
             app.state.inputs = InputService(service, asr, max_audio_bytes=limits["max_audio_bytes"])
             voice = build_pcm_voice(configuration, app.state.inputs)
@@ -205,6 +207,10 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
                     if voice is not None:
                         await voice.close()
                 finally:
-                    await pool.close()
+                    try:
+                        if robot is not None:
+                            await robot.close()
+                    finally:
+                        await pool.close()
     app.router.lifespan_context = lifespan
     return app

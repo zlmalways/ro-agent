@@ -1,5 +1,6 @@
 """Step 26: hold real HTTP replies; never substitute list/detail success payloads."""
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 from playwright.async_api import async_playwright, expect
@@ -45,9 +46,9 @@ async def historical_pair(page):
 
 @pytest.mark.parametrize('held',['list','detail'])
 async def test_full_refresh_waits_for_both_before_publishing(configuration,postgres_store,tmp_path,held):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,_,page):
+    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,ws,page):
         await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='binding-b'")
-        await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,value}','false') WHERE binding_id='test-binding'")
+        await ws.send(json.dumps({'type':'readiness','nav_server_ready':False}))
         arrived,release=asyncio.Event(),asyncio.Event()
         async def hold(route):
             reply=await route.fetch()
@@ -160,8 +161,9 @@ async def test_reconnect_between_queries_does_not_mix_connection_generations(con
 
 
 async def test_bad_list_cannot_be_overruled_by_newer_healthy_detail(configuration,postgres_store,tmp_path):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,_,page):
-        await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,value}','7') WHERE binding_id='test-binding'")
+    async with fleet_page(configuration,postgres_store,tmp_path) as (app,_,_,_,page):
+        nav = app.state.robot.sessions[('test-customer','test-binding')].observations['nav_server_ready']
+        nav['value'] = 7
         arrived,release=asyncio.Event(),asyncio.Event()
         async def hold(route):
             reply=await route.fetch()
@@ -172,7 +174,7 @@ async def test_bad_list_cannot_be_overruled_by_newer_healthy_detail(configuratio
         try:
             await page.locator('#refresh-robot').click()
             await asyncio.wait_for(arrived.wait(),5)
-            await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,value}','true') WHERE binding_id='test-binding'")
+            nav['value'] = True
         finally:
             release.set()
             await page.unroute_all(behavior='wait')

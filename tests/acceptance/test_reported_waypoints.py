@@ -102,9 +102,7 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
 
         # Expire just the actual report. Navigation and the skill list are still fresh.
         stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-        await postgres_store.pool.execute("""UPDATE ra_robot_bindings SET observations =
-            jsonb_set(observations, '{waypoint_names,received_at}', to_jsonb($1::text))
-            WHERE binding_id='test-binding'""", stale)
+        app.state.robot.sessions[("test-customer", "test-binding")].observations["waypoint_names"]["received_at"] = stale
         shown = await snapshot()
         assert not shown["waypoints"] and shown["readiness"]["nav_server_ready"]
         assert set(shown["brain_skills"]) == {"拿水"}

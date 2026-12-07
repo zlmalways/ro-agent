@@ -5,6 +5,8 @@ import asyncpg
 import pytest
 
 from robot_agent.application.resources import Resources
+from robot_agent.adapters.dlv0 import Dlv0Robot, RobotSession
+from robot_agent.domain.robot_report import record_observations
 from robot_agent.domain.models import TrustedContext
 from robot_agent.domain.robot_report import RobotReportError
 
@@ -33,8 +35,18 @@ async def test_resource_write_requires_maintainer(postgres_store):
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_resource_versions") == 0
 
 
+def live_resources(store, **options):
+    robot = Dlv0Robot(service=None, write_gate=None, max_frame_bytes=8192)
+    binding = {"customer_id": ADMIN.customer_id, "binding_id": "test-binding"}
+    session = RobotSession(binding, 1, None)
+    robot.sessions[ADMIN.customer_id, "test-binding"] = session
+    resources = Resources(store, freshness_seconds=60, max_entries=100,
+                          connected_robots=robot.connected_robots, reported_state=robot.reported_state, **options)
+    return resources, session
+
+
 async def test_readiness_not_refreshed_by_unrelated_telemetry(postgres_store):
-    resources = Resources(postgres_store, freshness_seconds=60, max_entries=100)
+    resources, session = live_resources(postgres_store)
     await resources.put(ADMIN, "test-binding", "environment", {"table": "test table"}, ("test-survey",))
     await resources.put(ADMIN, "test-binding", "capability", {"pick": "test pick skill"}, ("test-preset",))
     stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
@@ -45,7 +57,7 @@ async def test_readiness_not_refreshed_by_unrelated_telemetry(postgres_store):
                     "brain_skills": {"value": [{"skill_id": "pick"}], "received_at": fresh, "connection_generation": 1},
                     "nav_server_ready": {"value": True, "received_at": stale, "connection_generation": 1},
                     "battery": {"value": 80, "received_at": fresh, "connection_generation": 1}}
-    await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=$1::jsonb", json.dumps(observations))
+    session.observations.update(observations)
     snap = await resources.snapshot(ADMIN)
     assert snap.waypoints["table"].endswith(":1:table")
     assert "nav_server_ready" not in snap.readiness
@@ -59,22 +71,14 @@ async def test_resource_does_not_invent_robot_skill(postgres_store):
     assert not snap.waypoints
 
 
-async def test_reported_places_follow_current_map_and_connection(postgres_store, monkeypatch):
+async def test_reported_places_follow_current_map_and_connection(postgres_store):
     # The clock can give two separate reports the same timestamp.
     clock = datetime.now(timezone.utc)
 
-    class SameTick(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock
-
-    monkeypatch.setattr("robot_agent.adapters.postgres.datetime", SameTick)
-    resources = Resources(postgres_store, freshness_seconds=60, max_entries=100, use_reported_waypoints=True)
-    binding = {"customer_id": ADMIN.customer_id, "binding_id": "test-binding"}
+    resources, session = live_resources(postgres_store, use_reported_waypoints=True)
 
     async def report(**fields):
-        async with postgres_store.system_unit_of_work() as tx:
-            await tx.update_observations(binding, 1, fields)
+        record_observations(session.observations, session.generation, fields, clock)
         return await resources.snapshot(ADMIN)
 
     assert not (await report(connected=True, waypoint_names=["门口"])).waypoints
@@ -87,7 +91,7 @@ async def test_reported_places_follow_current_map_and_connection(postgres_store,
     second = await report(map="二楼", waypoint_names=["门口"])
     assert set(second.waypoints) == {"门口"}
     assert second.waypoints["门口"] != first.waypoints["门口"]
-    # This deliberately bypasses ingress to simulate damaged historical rows.
+    # This deliberately bypasses ingress to exercise the snapshot validation guard.
     # Segment 3 now diagnoses the damage instead of silently treating it as no places.
     with pytest.raises(RobotReportError, match="REPORT_INVALID:waypoint_names"):
         await report(waypoint_names="门口")
@@ -96,8 +100,7 @@ async def test_reported_places_follow_current_map_and_connection(postgres_store,
     assert not (await report(connected=False, waypoint_names=["门口"])).waypoints
 
     stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    await postgres_store.pool.execute("""UPDATE ra_robot_bindings SET observations =
-        jsonb_set(observations, '{map,received_at}', to_jsonb($1::text))""", stale)
+    session.observations["map"]["received_at"] = stale
     assert not (await report(connected=True, waypoint_names=["门口"])).waypoints
     await report(map="二楼", waypoint_names=["门口"])
     await postgres_store.pool.execute("UPDATE ra_robot_bindings SET connection_generation=connection_generation+1")

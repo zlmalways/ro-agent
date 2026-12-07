@@ -210,7 +210,7 @@ class Runtime:
                     await self.service.dispatch_next(self.deployment_id, wait_for_send=False)
                 except (DependencyUnavailable, PreflightBlocked) as exc:
                     self.error = type(exc).__name__
-                    logging.getLogger(__name__).warning("runtime dependency unavailable: %s", self.error)
+                    logging.getLogger(__name__).warning("runtime dependency unavailable: %s", exc.reason)
                 except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError,
                         asyncpg.InternalClientError) as exc:
                     if not is_storage_connection_error(exc):

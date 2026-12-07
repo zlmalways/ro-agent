@@ -3,7 +3,6 @@ from tests.fixtures.submission import submit_and_plan
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import json
 
 import httpx
 import pytest
@@ -119,6 +118,7 @@ async def connected_formal_service(service, store):
     robot = Dlv0Robot(service=service, write_gate=WriteFixture(), max_frame_bytes=8192)
     service.robot = robot
     service.resources.connected_robots = robot.connected_robots
+    service.resources.reported_state = robot.reported_state
     session, frames = await connect_session(robot)
     await robot.handle(session, {"type": "readiness", "busy": False, "nav_server_ready": True, "brain_server_ready": True,
                                  "brain_engine": "ready", "waypoint_names": ["test-table"], "brain_skills": [{"skill_id": "test-pick"}]})
@@ -197,9 +197,7 @@ async def test_reconnect_during_prepared_check_requires_current_evidence(persist
 async def test_hello_skills_remain_valid_in_current_connection(persisted_service, postgres_store):
     service, _ = persisted_service
     robot, session, frames = await connected_formal_service(service, postgres_store)
-    observations = json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings"))
-    observations["skills"]["received_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=$1::jsonb", json.dumps(observations))
+    session.observations["skills"]["received_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     snapshot = await service.resources.snapshot(USER)
     assert snapshot.skills == frozenset({"move_to", "vla_skill"})
 
@@ -209,10 +207,10 @@ async def test_command_deadline_marks_unknown_and_keeps_slot(persisted_service, 
     service.command_timeout_seconds = 30
     view = await submit_and_plan(service, USER, INPUT, "key")
     await service.dispatch_next("test-deployment")
-    await postgres_store.pool.execute("UPDATE ra_commands SET dispatch_started_at=clock_timestamp()-interval '60 seconds'")
+    robot.session.dispatch_started_at -= 60
     await service.expire_commands("test-deployment")
     result = await service.get(USER, view.task_id)
-    assert result.reason_code == "RESULT_UNKNOWN"
+    assert result.reason_code == "COMMAND_TIMEOUT"
     assert result.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == view.task_id
     await service.dispatch_next("test-deployment")

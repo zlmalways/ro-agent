@@ -1,4 +1,4 @@
-"""One task-write boundary: external effects run only after stored dispatch facts."""
+"""One task-write boundary: live commands run on their owning robot connection."""
 
 import asyncio
 from dataclasses import dataclass, replace
@@ -9,11 +9,12 @@ import logging
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from robot_agent.domain.models import (
-    ChangeSet, ConflictError, Decision, DependencyUnavailable, ModelOutputError, NotFoundError, Plan, PlanError,
-    PlanningRepair, PreflightBlocked, ReadinessBlocked, RobotAllocation, SendObservation, Task, TaskEvent, TaskView, TrustedContext,
+    CandidatePlan, CandidateStep, ChangeSet, ConflictError, ContextSnapshot, Decision, DependencyUnavailable, ModelOutputError, NotFoundError, Plan, PlanError,
+    PlanningRepair, PreflightBlocked, ReadinessBlocked, SendObservation, Task, TaskEvent, TaskView, TrustedContext,
 )
 from robot_agent.domain.errors import error_code, make_error, public_error, stop_task
 from robot_agent.domain.conversation import conversation_interaction
+from robot_agent.domain.robot_report import RobotReportError
 from robot_agent.domain.validation import validate_plan
 
 from .scheduling import schedule
@@ -21,7 +22,7 @@ from .executor import Executor
 from .preflight import Preflight, approval_covers
 from robot_agent.domain.transitions import (
     EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resume_execution, completed_state,
-    inflight_commands, is_abandoned, remaining_steps, uncertain_execution,
+    inflight_commands, is_abandoned, remaining_steps, step_outcomes_at_restart, uncertain_execution,
 )
 
 
@@ -32,9 +33,10 @@ def step_description(action, args, labels):
     return "调用技能：" + labels.get(skill_id, skill_id)
 
 
-def plan_has_started(task):
+def plan_has_started(task, *, excluding=None):
     """Whether any action in this plan has been attempted outside PREPARED/NOT_SENT."""
-    return any(command.dispatch_state not in {"PREPARED", "NOT_SENT"} for command in task.commands)
+    return any(command.dispatch_state not in {"PREPARED", "NOT_SENT"} for command in task.commands
+               if command.command_id != excluding)
 
 
 def task_view(task, allocation_robot_binding_id=None):
@@ -64,7 +66,7 @@ def task_view(task, allocation_robot_binding_id=None):
 @dataclass
 class PlanningWork:
     task: Task
-    allocation: RobotAllocation
+    snapshot: ContextSnapshot
     job: asyncio.Task | None = None
     completing: bool = False
 
@@ -129,6 +131,7 @@ class TaskService:
         return await self.get(context, identifier)
 
     async def view_in_transaction(self, tx, task, *, context=None):
+        task = self._current_execution(task)
         view = task_view(task, await tx.task_allocation_binding(task))
         if hasattr(tx, "conversation_messages"):
             messages = list(await tx.conversation_messages(task.conversation_id or task.task_id))
@@ -162,7 +165,7 @@ class TaskService:
             steps = "\n".join(f"{i}. {step_description(step.action, step.args, labels)}"
                               for i, step in enumerate(task.plan.steps, 1))
             suffix = ("请确认执行或拒绝这个计划。" if task.state == "WAITING_APPROVAL"
-                      else "计划已通过现有执行策略检查，等待执行。")
+                      else "计划已保存，等待下发动作。")
             await record("plan:" + task.plan.plan_id, "执行计划：\n" + steps + "\n" + suffix)
         if assistant_message:
             kind, text = assistant_message
@@ -183,7 +186,19 @@ class TaskService:
                         "当前没有仍在执行的动作。")
                 await record("execution-paused:" + pause_key, text + "后续步骤已暂停，等待你选择继续或结束本轮任务。")
         elif task.state == "CANCELLED":
-            if task.reason_code == "APPROVAL_REJECTED" and not task.error:
+            if task.restart_step_outcomes:
+                labels = {"SUCCEEDED": "成功", "FAILED": "失败", "SKIPPED": "已跳过", "CONFLICT": "回执冲突",
+                          "RESULT_UNKNOWN": "结果未知", "NOT_SENT": "未执行"}
+                lines = ["平台重启，原任务已结束。重启时各步记录如下："]
+                for number, step in enumerate(task.plan.steps, 1):
+                    outcome = task.restart_step_outcomes[step.step_id]
+                    label = labels[outcome]
+                    if step.step_id in task.skipped_steps and outcome != "SKIPPED":
+                        label += "（用户已跳过）"
+                    description = step_description(step.action, step.args, task.snapshot.capability_labels)
+                    lines.append(f"{number}. {description} — {label}")
+                text = "\n".join(lines)
+            elif task.reason_code == "APPROVAL_REJECTED" and not task.error:
                 text = "已拒绝这个计划，可以继续输入。"
             else:
                 text = ("本轮规划已暂停，可以继续在这个会话中输入。"
@@ -206,6 +221,23 @@ class TaskService:
                 await record("receipt:" + command.command_id + ":" + command.outcome,
                              "机器人补充回报：动作" + label + "。原任务不会继续执行后续步骤。")
 
+    def _execution_session(self, task):
+        if task.snapshot is None:
+            return None
+        session = self.robot.execution_session_for(task.customer_id, task.snapshot.robot_binding_id, task.snapshot.generation)
+        if session and session.allocation and session.allocation.task_id == task.task_id:
+            return session
+        return None
+
+    def _current_execution(self, task):
+        session = self._execution_session(task)
+        live = session.execution if session else None
+        return live if live and live.version == task.version else task
+
+    async def _reload_execution(self, tx, task, *, for_update=False):
+        session = self._execution_session(task)
+        return await tx.load_task(task.task_id, for_update=for_update, live_task=session.execution if session else None)
+
     async def _persist(self, tx, change, *, assistant_message=None):
         """Single task-write policy for every channel and execution entry point."""
         task = change.task
@@ -215,6 +247,9 @@ class TaskService:
             change = replace(change, task=task)
         await tx.apply_changes(change)
         await self._record_conversation_change(tx, change, assistant_message)
+        session = self._execution_session(task)
+        if session:
+            tx.on_commit(session.record_execution, session.allocation, task)
         return change
 
     async def submit(self, context, value, request_key, *, wait_for_plan=False):
@@ -346,42 +381,22 @@ class TaskService:
         self._dispatches.clear()
 
     async def _cancel_invalid_planning(self):
-        # Do not use the earlier list_tasks snapshot: a queued task may have
-        # acquired its allocation since that scan (the historical M4 race).
+        # A planning job belongs to one task version and one robot connection.
         for work in list(self._planning.values()):
             async with self.store.system_unit_of_work() as tx:
                 if work.job.done() or work.job.cancelling() or work.completing:
                     continue
-                current = await tx.load_task(work.task.task_id, for_update=True)
-                if await self._abandon_if_disabled(tx, current):
-                    work.job.cancel()
-                    continue
-                allocation = await tx.task_allocation(current)
-                binding = await tx.get_binding(current.customer_id, work.allocation.robot_binding_id)
-                valid_binding = (binding and binding["enabled"] and not binding["isolation_reason"]
-                                 and binding["connection_generation"] == work.allocation.snapshot.generation)
-                valid = (current.state == "PLANNING" and not current.cancel_requested and not current.result_disputed and not current.advancement_stopped
-                         and current.version == work.task.version and allocation is not None
-                         and allocation.allocation_id == work.allocation.allocation_id and valid_binding)
+                valid = await self._current_planning_task(tx, work) is not None
                 if not valid:
-                    if current.state == "PLANNING" and current.version == work.task.version:
-                        changed = replace(current, state="BLOCKED", reason_code="REVALIDATION_REQUIRED",
-                                          resume_phase="PLANNING", version=current.version + 1)
-                        await self._persist(tx, ChangeSet(changed))
-                        await tx.append_event(current.task_id, TaskEvent("planning_interrupted", {"reason_code": changed.reason_code}))
-                        await self._release_unstarted(tx, changed)
                     work.job.cancel()
 
     async def _run_planning(self, work):
         try:
             # Starting after commit also covers cancellation between commit and launch.
             async with self.store.system_unit_of_work() as tx:
-                current = await tx.load_task(work.task.task_id, for_update=True)
-                allocation = await tx.task_allocation(current)
-                if (current.state != "PLANNING" or current.version != work.task.version or allocation is None
-                        or allocation.allocation_id != work.allocation.allocation_id):
+                if await self._current_planning_task(tx, work) is None:
                     return
-            await self._generate_plan(work.task, work.allocation.snapshot, work=work)
+            await self._generate_plan(work.task, work.snapshot, work=work)
         except asyncio.CancelledError:
             # A shutdown/explicit cancellation invalidates unsent planning only.
             async with self.store.system_unit_of_work() as tx:
@@ -446,20 +461,28 @@ class TaskService:
             if current.version != task.version:
                 return None
             # Recheck DB evidence after the asynchronous resource read, inside the slot lock.
+            # Disconnect cleanup takes this same transaction lock after removing
+            # the live session. Either we see it gone, or cleanup sees our claim.
+            online = self.robot.connected_robots(task.customer_id)
             verified = []
             for snapshot in candidates:
+                if online.get(snapshot.robot_binding_id) != snapshot.generation:
+                    continue
                 binding = await tx.get_binding(task.customer_id, snapshot.robot_binding_id)
                 if (binding and binding["enabled"] and not binding["isolation_reason"]
                         and (not snapshot.binding_version or (binding["version"] == snapshot.binding_version
                              and binding["connection_generation"] == snapshot.generation))):
                     verified.append(snapshot)
-            result = await schedule(task, verified, tx, deployment_id)
+            result = await schedule(task, verified, tx)
             if result.status == "assigned":
                 state, reason, phase = ("READY" if task.plan else "PLANNING"), "", ""
             else:
                 waiting = result.status == "waiting"
                 state, reason, phase = ("QUEUED" if waiting else "BLOCKED"), result.reason_code, ""
             changed = replace(task, state=state, reason_code=reason, resume_phase=phase, version=task.version + 1)
+            if state == "PLANNING":
+                changed = replace(changed, planning_robot_id=result.snapshot.robot_binding_id,
+                                  planning_generation=result.snapshot.generation)
             if (state, reason, phase) != (task.state, task.reason_code, task.resume_phase):
                 await self._persist(tx, ChangeSet(changed))
                 await tx.append_event(task_id, TaskEvent("scheduled", {"state": state, "reason_code": reason}))
@@ -471,7 +494,7 @@ class TaskService:
             return None
         if changed.plan is None:
             key = (changed.customer_id, changed.task_id)
-            work = PlanningWork(changed, result.allocation)
+            work = PlanningWork(changed, result.snapshot)
             work.job = asyncio.create_task(self._run_planning(work), name="plan:" + changed.task_id)
             self._planning[key] = work
             self._watch_work(work.job, self._planning, key, work)
@@ -486,12 +509,15 @@ class TaskService:
             return None
         if await self._abandon_if_disabled(tx, current):
             return None
-        allocation = await tx.task_allocation(current)
-        binding = await tx.get_binding(current.customer_id, work.allocation.robot_binding_id)
-        if (allocation is None or allocation.allocation_id != work.allocation.allocation_id
-                or allocation.snapshot.snapshot_id != work.allocation.snapshot.snapshot_id
-                or not binding or not binding["enabled"] or binding["isolation_reason"]
-                or binding["connection_generation"] != work.allocation.snapshot.generation):
+        selected = work.snapshot
+        if (current.planning_robot_id, current.planning_generation) != (selected.robot_binding_id, selected.generation):
+            return None
+        binding = await tx.get_binding(current.customer_id, selected.robot_binding_id)
+        online = self.robot.connected_robots(current.customer_id)
+        if not binding or binding["connection_generation"] != selected.generation or online.get(selected.robot_binding_id) != selected.generation:
+            await self._abandon_task(tx, current, "COMMAND_CONNECTION_LOST")
+            return None
+        if binding["isolation_reason"]:
             changed = stop_task(replace(current, state="BLOCKED", version=current.version + 1),
                                 "REVALIDATION_REQUIRED", phase="planning")
             await self._persist(tx, ChangeSet(changed))
@@ -561,6 +587,8 @@ class TaskService:
         records = ()
         check = None
         assistant_message = None
+        planning_failure = None
+        candidate = None
         try:
             candidate = await self._generate_candidate(task, snapshot, work=work)
             if candidate is None:
@@ -579,6 +607,8 @@ class TaskService:
                                   snapshot=snapshot, plan=Plan(str(uuid4()), 1, check.validation.steps, check.validation.snapshot_id))
                 records = check.records
         except (DependencyUnavailable, PreflightBlocked, PlanError, PermissionError) as exc:
+            if candidate is None and isinstance(exc, DependencyUnavailable):
+                planning_failure = exc
             code = error_code(exc, "PLAN_INVALID" if isinstance(exc, PlanError) else "INTERNAL_ERROR")
             changed = stop_task(replace(task, state="FAILED" if isinstance(exc, PlanError) else "BLOCKED",
                                         reason_code=code), exc, phase="planning", fallback=code)
@@ -592,13 +622,9 @@ class TaskService:
         # must not turn a committed provider failure into a silent cancellation.
         work.completing = True
         async with self.store.system_unit_of_work() as tx:
-            current = await tx.load_task(task.task_id, for_update=True)
-            if await self._abandon_if_disabled(tx, current):
+            current = await self._current_planning_task(tx, work)
+            if current is None:
                 return
-            allocation = await tx.task_allocation(task)
-            if (current.version != task.version or current.state != "PLANNING" or allocation is None
-                    or allocation.allocation_id != work.allocation.allocation_id or allocation.snapshot.snapshot_id != snapshot.snapshot_id):
-                return  # Cancellation/recovery won; never resurrect it or release a later task's slot.
             if check is not None and changed.plan is not None:
                 # The setting write uses the same short system transaction lock.
                 # Capture it at plan creation, including changes made while the LLM ran.
@@ -617,12 +643,18 @@ class TaskService:
             await tx.append_event(task.task_id, TaskEvent("planned", {"state": changed.state, "reason_code": changed.reason_code}))
             if changed.state != "READY":
                 await self._release_unstarted(tx, changed)
+        # Notify the waiting caller or background scheduler only after the error is durable.
+        if planning_failure is not None and changed.reason_code == error_code(planning_failure):
+            raise planning_failure
 
     async def _release_allocation(self, tx, task):
         # Called only with current task facts inside the short state transaction.
         allocation = await tx.task_allocation(task)
         if allocation:
             await tx.release_allocation(allocation)
+            session = self.robot.session_for(task.customer_id, allocation.robot_binding_id, allocation.snapshot.generation)
+            if session:
+                tx.on_commit(session.release, allocation)
 
     async def _release_unstarted(self, tx, task):
         if task.state in EXECUTION_PAUSE_STATES and not task.cancel_requested and not task.advancement_stopped:
@@ -656,7 +688,7 @@ class TaskService:
             raise ConflictError("task version changed")
         if not await self.policy.can_cancel(context, task):
             raise PermissionError("CANCEL_POLICY_UNAVAILABLE")
-        return task, digest, False
+        return self._current_execution(task), digest, False
 
     async def pause_execution(self, context, conversation_id, expected_version, request_key, *,
                               expected_turn_id, plan_id, expected_command_id):
@@ -698,7 +730,7 @@ class TaskService:
             if observation is None:
                 observation = SendObservation(False, True, "SEND_INTERRUPTED")
             async with self.store.system_unit_of_work() as tx:
-                latest = await tx.load_task(task.task_id, for_update=True)
+                latest = await self._reload_execution(tx, task, for_update=True)
                 result = {"request_key": request_key,
                           "status": "SENT" if observation.sent else "UNKNOWN" if observation.may_have_sent else "NOT_SENT",
                           "code": "CANCEL_SENT" if observation.sent else error_code(observation.reason_code, "SEND_FAILED"),
@@ -807,6 +839,7 @@ class TaskService:
                 raise ConflictError("task version changed")
             if not await self.policy.can_cancel(context, task):
                 raise PermissionError("CANCEL_POLICY_UNAVAILABLE")
+            task = self._current_execution(task)
             controls = conversation_interaction(task)
             if not (controls["can_pause"] or controls["can_stop"] or controls["can_decide"] or controls["can_end_execution"]
                     or (controls["can_message"] and task.state == "NEEDS_CLARIFICATION")):
@@ -839,7 +872,7 @@ class TaskService:
                        "NOT_SENT": "停止请求未能发送，尚未确认机器人停止。",
                        "UNKNOWN": "停止请求是否送达尚未确认，尚未确认机器人停止。"}[status]
             async with self.store.system_unit_of_work() as tx:
-                current = await tx.load_task(task.task_id, for_update=True)
+                current = await self._reload_execution(tx, task, for_update=True)
                 changed = replace(current, version=current.version + 1, cancel_result={
                     "status": status, "code": "CANCEL_SENT" if observation.sent else error_code(observation.reason_code, "SEND_FAILED"),
                     "message": message, "occurred_at": datetime.now(timezone.utc).isoformat()})
@@ -890,18 +923,19 @@ class TaskService:
         await self._abandon_disabled_tasks()
         async with self.store.system_unit_of_work() as tx:
             tasks = await tx.list_tasks()
-            allocated = set()
+            holders = {}
             for customer_id in {task.customer_id for task in tasks}:
-                allocated.update((item.customer_id, item.task_id) for item in (await tx.allocations(customer_id)).values())
+                for allocation in (await tx.allocations(customer_id)).values():
+                    holders[customer_id, allocation.robot_binding_id] = allocation.task_id
         jobs = []
         for task in self.queue_policy.order(tasks):
-            if (task.customer_id, task.task_id) not in allocated:
-                continue
             if task.plan is None or task.snapshot is None or task.cancel_requested or task.result_disputed or task.advancement_stopped:
                 continue
-            if task.state not in {"READY", "QUEUED", "RUNNING"}:
+            if task.state not in {"READY", "RUNNING"}:
                 continue
             key = (task.customer_id, task.snapshot.robot_binding_id)
+            if holders.get(key) not in (None, task.task_id):
+                continue
             job = self._dispatches.get(key)
             if job is None:
                 job = asyncio.create_task(self._run_dispatch(task), name="dispatch:" + task.task_id)
@@ -911,6 +945,157 @@ class TaskService:
         if wait_for_send:
             await self._join_work(jobs)
 
+    async def _workflow_availability(self, tx, context, binding_id):
+        customer_id = context.customer_id
+        binding = await tx.get_binding(customer_id, binding_id)
+        if binding is None:
+            raise NotFoundError("object not found")
+        holder = await tx.workflow_holder(context, binding_id)
+        if holder:
+            pending = None
+            if holder["pending_steps"] is not None:
+                pending = {"task_id": holder["task_id"], "version": holder["version"], "name": holder["goal_text"],
+                           "can_start": "approver" in context.roles,
+                           "steps": [{"action": s["action"], "args": s["args"]} for s in json.loads(holder["pending_steps"])]}
+            return "机器人在忙", pending, None
+
+        session = self.robot.session_for(customer_id, binding_id, binding["connection_generation"])
+        if not binding["enabled"] or binding["isolation_reason"] or not session:
+            return "机器人当前不可用", None, None
+        snapshot = await self.resources.workflow_snapshot(tx, context, binding)
+        busy = snapshot.readiness.get("busy")
+        if busy is True or session.allocation:
+            return "机器人在忙", None, None
+        if busy is not False:
+            return "机器人忙闲状态尚未确认", None, None
+
+        waiters = await tx.workflow_waiters(customer_id, binding_id)
+        if waiters["bound"]:
+            return "机器人在忙", None, None
+        if waiters["unbound"]:
+            # A queued, unassigned task gets the sole available robot under
+            # normal scheduling. Do not let an explicit reservation jump it.
+            online = self.robot.connected_robots(customer_id)
+            allocations = await tx.allocations(customer_id)
+            for other in await tx.customer_bindings(customer_id):
+                key = other["binding_id"]
+                if (key == binding_id or key in allocations or other["isolation_reason"]
+                        or online.get(key) != other["connection_generation"]):
+                    continue
+                try:
+                    other_snapshot = await self.resources.workflow_snapshot(tx, context, other)
+                except RobotReportError:
+                    continue
+                if other_snapshot.readiness.get("busy") is False:
+                    break
+            else:
+                return "机器人在忙", None, None
+        return "", None, snapshot
+
+    async def workflow_availability(self, context, binding_id):
+        async with self.store.system_unit_of_work() as tx:
+            reason, pending, _ = await self._workflow_availability(tx, context, binding_id)
+            return {"available": not reason, "reason": reason, "pending": pending}
+
+    async def reserve_workflow(self, context, binding_id, workflow_id, expected_version, request_key):
+        if not request_key:
+            raise PlanError("REQUEST_KEY_REQUIRED")
+        digest = sha256(json.dumps([binding_id, workflow_id, expected_version]).encode()).hexdigest()
+        async with self.store.system_unit_of_work() as tx:
+            previous = await tx.get_request(context.customer_id, context.actor_id, request_key, "reserve_workflow")
+            if previous:
+                if previous[0] != digest:
+                    raise ConflictError("request key content conflict")
+                task = await tx.load_task(previous[1])
+                return {"task_id": task.task_id, "state": task.state}
+            reason, _, snapshot = await self._workflow_availability(tx, context, binding_id)
+            if reason:
+                raise ConflictError(reason)
+            flow = await tx.get_robot_workflow(context.customer_id, binding_id, workflow_id)
+            if flow is None:
+                raise NotFoundError("object not found")
+            if flow["version"] != expected_version:
+                raise ConflictError("方案已修改，请刷新后重新选用。")
+            steps = tuple(CandidateStep(f"s{i}", step["action"], step["args"], (f"s{i-1}",) if i > 1 else ())
+                          for i, step in enumerate(flow["steps"], 1))
+            if self.max_plan_steps is not None and len(steps) > self.max_plan_steps:
+                raise PlanError("工作流超过当前步数上限。")
+            checked = validate_plan(CandidatePlan("plan", steps), snapshot, self.catalog)
+            plan = Plan(str(uuid4()), 1, checked.steps, snapshot.snapshot_id)
+            task_id = str(uuid4())
+            task = Task(task_id, context.customer_id, context.actor_kind, context.actor_id, flow["name"],
+                        state="WAITING_START", unit_id=str(uuid4()), conversation_id=task_id, turn_seq=1)
+            await tx.insert_task(task)
+            await tx.append_message(context.customer_id, task_id, task_id, "user", "user_text", flow["name"])
+            task = replace(task, plan=plan, snapshot=snapshot, version=task.version + 1)
+            session = self.robot.session_for(context.customer_id, binding_id, snapshot.generation)
+            if session is None or not await self._occupy_session(tx, task, snapshot, session):
+                raise ConflictError("机器人状态已变化，请刷新后重新选用。")
+            await self._persist(tx, ChangeSet(task), assistant_message=("reply", "工作流已占用机器人，等待开始。"))
+            await tx.append_event(task_id, TaskEvent("workflow_reserved", {
+                "workflow_id": workflow_id, "workflow_version": expected_version, "binding_id": binding_id}))
+            await tx.put_request(context.customer_id, context.actor_id, request_key, digest, task_id, "reserve_workflow")
+            return {"task_id": task_id, "state": task.state}
+
+    async def start_workflow(self, context, binding_id, task_id, expected_version, request_key):
+        if not request_key:
+            raise PlanError("REQUEST_KEY_REQUIRED")
+        digest = sha256(json.dumps([binding_id, task_id, expected_version]).encode()).hexdigest()
+        async with self.store.system_unit_of_work() as tx:
+            task = await tx.load_task(task_id, for_update=True)
+            if (not await self.policy.can_control(context, task) or task.snapshot is None
+                    or task.snapshot.robot_binding_id != binding_id):
+                raise NotFoundError("object not found")
+            if not await self.policy.can_approve(context, task):
+                raise PermissionError("APPROVAL_DENIED")
+            previous = await tx.get_request(context.customer_id, context.actor_id, request_key, "start_workflow")
+            if previous:
+                if previous[0] != digest:
+                    raise ConflictError("request key content conflict")
+                return {"task_id": task_id, "state": task.state}
+            if (task.state != "WAITING_START" or task.version != expected_version
+                    or task.cancel_requested or task.advancement_stopped or task.result_disputed):
+                raise ConflictError("这条任务已不再等待本次启动，请刷新状态。")
+            session = self.robot.session_for(context.customer_id, binding_id, task.snapshot.generation)
+            allocation = await tx.task_allocation(task)
+            if (not allocation or allocation.robot_binding_id != binding_id or not session or not session.allocation
+                    or session.allocation.allocation_id != allocation.allocation_id):
+                raise ConflictError("原来的机器人已断开或占用已释放，请刷新状态。")
+
+            approval = self._plan_approval(context, task)
+            ready = replace(task, state="READY", version=task.version + 1)
+            await tx.append_message(task.customer_id, task.conversation_id, task_id, "user", "user_text",
+                                    "开始执行这个工作流。", message_id=task_id + ":workflow-start")
+            await self._persist(tx, ChangeSet(ready, decisions=(approval,)))
+            await tx.append_event(task_id, TaskEvent("workflow_started", {"plan_id": task.plan.plan_id}))
+            await tx.put_request(context.customer_id, context.actor_id, request_key, digest, task_id, "start_workflow")
+            return {"task_id": task_id, "state": ready.state}
+
+    async def _claim_first_action(self, tx, task, snapshot):
+        """Reserve the robot before publishing the first command to its live session."""
+        if task.commands:
+            return False
+        session = self.robot.session_for(task.customer_id, snapshot.robot_binding_id, task.snapshot.generation)
+        if session is None or session.generation != snapshot.generation:
+            await self._abandon_task(tx, task, "COMMAND_CONNECTION_LOST")
+            return False
+        if snapshot.valid_until and datetime.now(timezone.utc) >= snapshot.valid_until:
+            return False
+        result = await schedule(task, [snapshot], tx)
+        if result.status != "assigned":
+            return False
+        return await self._occupy_session(tx, task, snapshot, session)
+
+    async def _occupy_session(self, tx, task, snapshot, session):
+        allocation = await tx.claim_slot(self.store.deployment_id, task, snapshot)
+        if (self.robot.session_for(task.customer_id, snapshot.robot_binding_id, snapshot.generation) is not session
+                or (snapshot.valid_until and datetime.now(timezone.utc) >= snapshot.valid_until)
+                or not session.try_occupy(allocation)):
+            await tx.release_allocation(allocation)
+            return False
+        tx.on_rollback(session.release, allocation)
+        return True
+
     async def _run_dispatch(self, original):
         try:
             await self._dispatch_task(original)
@@ -918,7 +1103,7 @@ class TaskService:
             # A cancelled socket write may have reached the robot. Keep uncertainty
             # and the allocation instead of retrying or declaring physical failure.
             async with self.store.system_unit_of_work() as tx:
-                current = await tx.load_task(original.task_id, for_update=True)
+                current = await self._reload_execution(tx, original, for_update=True)
                 change = uncertain_execution(current, reason="SEND_INTERRUPTED", phase="write")
                 if change.task != current:
                     await self._persist(tx, change)
@@ -928,7 +1113,7 @@ class TaskService:
     async def _dispatch_task(self, task):
         async with self.store.system_unit_of_work() as tx:
             # Another dispatch may have finished after the scheduler's list read.
-            task = await tx.load_task(task.task_id)
+            task = await self._reload_execution(tx, task)
             if task.state not in {"READY", "QUEUED", "RUNNING"}:
                 return
             if task.cancel_requested or task.advancement_stopped or task.result_disputed or task.plan is None or task.snapshot is None:
@@ -938,10 +1123,6 @@ class TaskService:
                 # a new send; an in-flight command must wait for execution evidence.
                 return
             context = TrustedContext(task.customer_id, task.actor_kind, task.actor_id)
-            allocation = await tx.task_allocation(task)
-            if allocation is None or (allocation.customer_id, allocation.task_id, allocation.robot_binding_id) != (
-                    task.customer_id, task.task_id, task.snapshot.robot_binding_id):
-                return
             approvals = await tx.approvals(task)
         try:
             snapshot = await self.resources.snapshot(context, task.snapshot.robot_binding_id)
@@ -954,7 +1135,7 @@ class TaskService:
             return
         if check.authorization != "allow":
             async with self.store.system_unit_of_work() as tx:
-                current = await tx.load_task(task.task_id, for_update=True)
+                current = await self._reload_execution(tx, task, for_update=True)
                 if current.version != task.version:
                     return
                 started = any(item.dispatch_state not in {"PREPARED", "NOT_SENT"} for item in current.commands)
@@ -965,8 +1146,11 @@ class TaskService:
                 await tx.append_event(current.task_id, TaskEvent("dispatch_blocked", {"reason_code": reason}))
                 await self._release_unstarted(tx, current)
             return
+        checked_version = task.version
         async with self.store.system_unit_of_work() as tx:
-            task = await tx.load_task(task.task_id, for_update=True)
+            task = await self._reload_execution(tx, task, for_update=True)
+            if task.version != checked_version or inflight_commands(task):
+                return
             if task.cancel_requested or task.advancement_stopped or task.state not in {"READY", "QUEUED", "RUNNING"}:
                 return
             if await self._abandon_if_disabled(tx, task):
@@ -984,87 +1168,51 @@ class TaskService:
                 await tx.append_event(task.task_id, TaskEvent("dispatch_blocked", {"reason_code": reason}))
                 await self._release_unstarted(tx, task)
                 return
-            prepared = next((item for item in task.commands if item.dispatch_state == "PREPARED"), None)
-            if prepared and not task.cancel_requested:
-                change = ChangeSet(replace(task, state="RUNNING", reason_code="", version=task.version + 1), prepared)
-            else:
-                change = self.executor.prepare(context, None, task)
-            if change.command:
-                if not prepared:
-                    command = replace(change.command, dispatch_generation=binding["connection_generation"],
-                                      owner_run_id=self.ownership.run_id)
-                    change = replace(change, command=command,
-                                     task=replace(change.task, commands=change.task.commands[:-1] + (command,)))
+            prepared = self.executor.prepare(context, None, task)
+            if prepared.command is None:
+                return
             allocation = await tx.task_allocation(task)
-            if change.command is None or allocation is None or allocation.task_id != task.task_id:
+            if allocation is None:
+                if not await self._claim_first_action(tx, task, snapshot):
+                    return
+            elif allocation.robot_binding_id != snapshot.robot_binding_id or allocation.snapshot.generation != snapshot.generation:
                 return
-            await self._persist(tx, replace(change, decisions=check.records))
-            await tx.append_event(task.task_id, TaskEvent("command_prepared", {"command_id": change.command.command_id}))
-        task = change.task
-        # Renew checks after PREPARED is committed; external dependencies never wait inside the DB transaction.
-        async with self.store.system_unit_of_work() as tx:
-            approvals = await tx.approvals(task)
-        try:
-            snapshot = await self.resources.snapshot(context, task.snapshot.robot_binding_id)
-            check = await self._check_plan(
-                task, context, task.plan, snapshot, "dispatch", approvals,
-                require_fresh_approval=not plan_has_started(task),
-            )
-        except (PlanError, PreflightBlocked, DependencyUnavailable, PermissionError) as exc:
-            await self._block_current(task, exc)
-            return
-        async with self.store.system_unit_of_work() as tx:
-            task = await tx.load_task(task.task_id, for_update=True)
-            if task.cancel_requested or task.advancement_stopped or task.state not in {"READY", "QUEUED", "RUNNING"}:
+            session = self._execution_session(task)
+            if session is None:
                 return
-            if await self._abandon_if_disabled(tx, task):
-                return
-            binding = await tx.get_binding(task.customer_id, task.snapshot.robot_binding_id)
-            if snapshot.binding_version and (not binding or binding["version"] != snapshot.binding_version
-                                             or binding["connection_generation"] != snapshot.generation):
-                await self._persist(tx, ChangeSet(replace(task, state="BLOCKED", reason_code="REVALIDATION_REQUIRED",
-                                                        version=task.version + 1)))
-                await tx.append_event(task.task_id, TaskEvent("dispatch_blocked", {"reason_code": "REVALIDATION_REQUIRED"}))
-                await self._release_unstarted(tx, task)
-                return
-            if check.authorization != "allow" or not binding or not binding["enabled"] or binding["isolation_reason"]:
-                reason = "AUTHORIZATION_" + check.authorization.upper() if check.authorization != "allow" else "BINDING_ISOLATED"
-                await self._persist(tx, ChangeSet(replace(task, state="BLOCKED", reason_code=reason,
-                                                        version=task.version + 1), decisions=check.records))
-                await tx.append_event(task.task_id, TaskEvent("dispatch_blocked", {"reason_code": reason}))
-                await self._release_unstarted(tx, task)
-                return
-            if task.state != "RUNNING" or task.result_disputed or not await self.ownership.healthy():
-                return
-            stored = next(item for item in task.commands if item.command_id == change.command.command_id)
-            if stored.dispatch_state != "PREPARED":
-                return
-            command = replace(stored, dispatch_state="DISPATCHING", dispatch_generation=binding["connection_generation"],
-                              owner_run_id=self.ownership.run_id)
-            task = replace(task, commands=tuple(command if item.command_id == command.command_id else item for item in task.commands),
-                           version=task.version + 1)
-            await self._persist(tx, ChangeSet(task, command, decisions=check.records))
-            await tx.append_event(task.task_id, TaskEvent("dispatching", {"command_id": command.command_id}))
+            command = replace(prepared.command, dispatch_state="DISPATCHING", owner_run_id=self.ownership.run_id,
+                              dispatch_started_at=datetime.now(timezone.utc))
+            running = replace(prepared.task, commands=task.commands + (command,))
+            if task.state != "RUNNING":
+                await self._persist(tx, ChangeSet(running, decisions=check.records))
+            else:
+                tx.on_commit(session.record_execution, session.allocation, replace(running, version=task.version))
         try:
             observation = (await self.robot.send(command) if await self.ownership.healthy()
                            else SendObservation(False, False, "OWNERSHIP_UNAVAILABLE", "runtime"))
         except (OSError, RuntimeError):
             observation = SendObservation(False, True, "SEND_INTERRUPTED")
+        sent_at = datetime.now(timezone.utc)
         if observation is None:
             observation = SendObservation(False, True, "SEND_INTERRUPTED")
         async with self.store.system_unit_of_work() as tx:
-            task = await tx.load_task(task.task_id, for_update=True)
+            task = await self._reload_execution(tx, task, for_update=True)
             if await self._abandon_if_disabled(tx, task):
-                task = await tx.load_task(task.task_id)
-            stored = next(item for item in task.commands if item.command_id == command.command_id)
+                task = await self._reload_execution(tx, task)
+            stored = next((item for item in task.commands if item.command_id == command.command_id), None)
+            if stored is None or stored.outcome in {"SUCCEEDED", "FAILED", "RESULT_UNKNOWN"}:
+                return
             if observation.sent:
-                updated = replace(stored, dispatch_state="SENT")
-            elif not observation.may_have_sent and stored.outcome not in {"SUCCEEDED", "FAILED"}:
+                session = self._execution_session(task)
+                if session:
+                    commands = tuple(replace(item, dispatch_state="SENT", sent_at=item.sent_at or sent_at) if item == stored else item
+                                     for item in task.commands)
+                    tx.on_commit(session.record_execution, session.allocation, replace(task, commands=commands))
+                return
+            if not observation.may_have_sent:
                 updated = replace(stored, dispatch_state="NOT_SENT", outcome="NONE")
-            elif stored.outcome not in {"SUCCEEDED", "FAILED"}:
-                updated = replace(stored, outcome="RESULT_UNKNOWN")
             else:
-                updated = stored
+                updated = replace(stored, outcome="RESULT_UNKNOWN")
             commands = tuple(updated if item.command_id == command.command_id else item for item in task.commands)
             changed = replace(task, commands=commands, version=task.version + 1)
             pausing = task.state in EXECUTION_PAUSE_STATES and task.pause_command_id == command.command_id
@@ -1074,7 +1222,7 @@ class TaskService:
                 ended = updated.dispatch_state == "NOT_SENT" or updated.outcome in {"SUCCEEDED", "FAILED"}
                 state = "PAUSED" if ended else "PAUSE_REQUESTED"
                 changed = replace(changed, state=state)
-            elif not observation.sent and stored.outcome not in {"SUCCEEDED", "FAILED"}:
+            else:
                 reason = error_code(observation.reason_code, "SEND_FAILED" if observation.may_have_sent else "SEND_NOT_ATTEMPTED")
                 state = task.state if task.state in (TERMINAL_TASK_STATES | {"CANCEL_REQUESTED"}) else "BLOCKED"
                 changed = stop_task(replace(changed, state=state, reason_code=task.reason_code or reason),
@@ -1089,38 +1237,66 @@ class TaskService:
                 await self._release_unstarted(tx, changed)
         return
 
-    async def on_robot_event(self, event):
+    async def on_robot_event(self, event, *, received_execution=None):
         async with self.store.system_unit_of_work() as tx:
             binding = await tx.get_binding(event.customer_id, event.robot_binding_id)
             if binding is None:
                 return
-            if event.connection_generation != binding["connection_generation"]:
+            if event.connection_generation != binding["connection_generation"] and received_execution is None:
                 await tx.record_diagnostic(binding, event.connection_generation, event.event_id,
                                            {"cmd_id": event.cmd_id, "state": event.state, "reason": "STALE_CONNECTION"})
                 return
-            related = await tx.tasks_for_binding(binding)
             if not binding["enabled"]:
-                for previous in related:
+                for previous in await tx.tasks_for_binding(binding):
                     await self._abandon_task(tx, previous, "ROBOT_DISABLED")
-                related = await tx.tasks_for_binding(binding)
-            task = next((task for task in related if any(command.command_id == event.cmd_id for command in task.commands)), None)
+            session = self.robot.session_for(event.customer_id, event.robot_binding_id, event.connection_generation)
+            live = session.execution if session else None
+            if binding["enabled"] and live and any(command.command_id == event.cmd_id for command in live.commands):
+                task = await self._reload_execution(tx, live, for_update=True)
+            else:
+                # After release, late evidence still belongs to the original stored command.
+                task = await tx.find_event_task(event)
+            if task is None and received_execution and session is None:
+                # The receipt arrived on the old authenticated socket before disconnection.
+                previous = await tx.load_task(received_execution.task_id, for_update=True)
+                if previous.version == received_execution.version and not is_abandoned(previous):
+                    await self._abandon_task(tx, received_execution, "COMMAND_CONNECTION_LOST")
+                    task = await tx.find_event_task(event)
+                elif is_abandoned(previous) and previous.plan == received_execution.plan:
+                    cmd = next(item for item in received_execution.commands if item.command_id == event.cmd_id)
+                    task = replace(previous, commands=previous.commands + (cmd,))
             if task is None:
                 await tx.record_diagnostic(binding, event.connection_generation, event.event_id,
                                            {"cmd_id": event.cmd_id, "state": event.state, "reason": "UNKNOWN_COMMAND"})
                 return
             if await tx.event_seen(event):
                 return
-            change = self.executor.apply_event(task, event, current_generation=binding["connection_generation"])
+            task = self._current_execution(task)
+            if event.connection_generation != binding["connection_generation"] and not is_abandoned(task):
+                return
+            change = self.executor.apply_event(task, event, current_generation=event.connection_generation)
             if change.task == task:
                 return
+            confirmed = replace(change.command, dispatch_state="SENT",
+                                sent_at=change.command.sent_at or event.received_at)
+            if event.state in {"pending", "running"}:
+                if session and session.execution and session.execution.task_id == task.task_id:
+                    original = next(item for item in task.commands if item.command_id == event.cmd_id)
+                    command = replace(confirmed, evidence_ids=original.evidence_ids)
+                    commands = tuple(command if item.command_id == event.cmd_id else item for item in task.commands)
+                    tx.on_commit(session.record_execution, session.allocation, replace(task, commands=commands))
+                return
+            confirmed = replace(confirmed, finished_at=confirmed.finished_at or event.received_at)
+            commands = tuple(confirmed if item.command_id == event.cmd_id else item for item in change.task.commands)
+            change = replace(change, task=replace(change.task, commands=commands), command=confirmed)
             await self._persist(tx, change)
             await tx.append_event(task.task_id, TaskEvent("robot_feedback", {"command_id": event.cmd_id,
                                                                           "state": change.task.state}))
             if change.command and change.command.evidence_conflict and not is_abandoned(task):
                 await tx.isolate_binding(binding, "EVIDENCE_CONFLICT", event.event_id)
-                for other in related:
+                for other in await tx.tasks_for_binding(binding):
                     if other.task_id != task.task_id and other.state not in TERMINAL_TASK_STATES:
-                        blocked = replace(other, state="BLOCKED", reason_code="EVIDENCE_CONFLICT",
+                        blocked = replace(self._current_execution(other), state="BLOCKED", reason_code="EVIDENCE_CONFLICT",
                                           result_disputed=True, version=other.version + 1)
                         await self._persist(tx, ChangeSet(blocked))
                         await tx.append_event(other.task_id, TaskEvent("binding_isolated", {"reason_code": "EVIDENCE_CONFLICT"}))
@@ -1132,7 +1308,7 @@ class TaskService:
 
     async def _block_current(self, original, reason, *, resume_phase="", phase="dispatch"):
         async with self.store.system_unit_of_work() as tx:
-            task = await tx.load_task(original.task_id, for_update=True)
+            task = await self._reload_execution(tx, original, for_update=True)
             if await self._abandon_if_disabled(tx, task):
                 return
             if task.version != original.version:
@@ -1143,6 +1319,17 @@ class TaskService:
             await self._persist(tx, ChangeSet(changed))
             await tx.append_event(task.task_id, TaskEvent("blocked", {"reason_code": code, "error_id": changed.error["error_id"]}))
             await self._release_unstarted(tx, task)
+
+    def _plan_approval(self, context, task):
+        ttl = getattr(self.policy, "approval_ttl_seconds", None)
+        if ttl is None or ttl <= 0 or not self.policy.version:
+            raise PreflightBlocked("APPROVAL_VALIDITY_UNAVAILABLE")
+        now = datetime.now(timezone.utc)
+        evidence = {"customer_id": task.customer_id, "plan_id": task.plan.plan_id, "plan_revision": task.plan.revision,
+                    "scope": tuple(step.step_id for step in task.plan.steps), "approver_id": context.actor_id,
+                    "policy_version": self.policy.version, "issued_at": now, "expires_at": now + timedelta(seconds=ttl),
+                    "revoked_at": None}
+        return Decision(str(uuid4()), "approval", "approve", self.policy.version, detail=evidence)
 
     async def decide(self, context, task_id, expected_version, decision, request_key, *, plan_id=None):
         if decision not in {"approve", "reject"}:
@@ -1169,19 +1356,12 @@ class TaskService:
         records, failure = (), None
         try:
             if decision == "approve":
-                ttl = getattr(self.policy, "approval_ttl_seconds", None)
-                if ttl is None or ttl <= 0 or not self.policy.version:
-                    raise PreflightBlocked("APPROVAL_VALIDITY_UNAVAILABLE")
-                now = datetime.now(timezone.utc)
-                evidence = {"customer_id": task.customer_id, "plan_id": task.plan.plan_id, "plan_revision": task.plan.revision,
-                            "scope": tuple(step.step_id for step in task.plan.steps), "approver_id": context.actor_id,
-                            "policy_version": self.policy.version, "issued_at": now, "expires_at": now + timedelta(seconds=ttl),
-                            "revoked_at": None}
+                approval = self._plan_approval(context, task)
                 snapshot = await self.resources.snapshot(context, task.snapshot.robot_binding_id)
-                check = await self._check_plan(task, context, task.plan, snapshot, "approval", approvals + [evidence])
+                check = await self._check_plan(task, context, task.plan, snapshot, "approval", approvals + [approval.detail])
                 state = "READY" if check.authorization == "allow" else "BLOCKED"
                 reason = "" if state == "READY" else "AUTHORIZATION_" + check.authorization.upper()
-                records = check.records + (Decision(str(uuid4()), "approval", "approve", self.policy.version, detail=evidence),)
+                records = check.records + (approval,)
             else:
                 state, reason = "CANCELLED", "APPROVAL_REJECTED"
         except (PlanError, PreflightBlocked, DependencyUnavailable, PermissionError) as exc:
@@ -1216,7 +1396,7 @@ class TaskService:
             return await self.get(context, current.conversation_id or current.task_id)
         return await self.get(context, current.conversation_id or current.task_id)
 
-    async def on_robot_connected(self, binding, frame):
+    async def on_robot_connected(self, binding, frame, *, received_at=None):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or not stored["enabled"] or stored["wire_robot_id"] != frame["robot_id"]:
@@ -1227,12 +1407,13 @@ class TaskService:
             for task in tasks:
                 await self._abandon_task(tx, task, "COMMAND_CONNECTION_LOST")
             tasks = await tx.tasks_for_binding(binding)
-            generation = await tx.activate_binding(stored, frame)
+            generation = await tx.activate_binding(stored, frame, received_at=received_at)
             await self._observe_busy(tx, stored, generation, frame, tasks)
         await self._cancel_invalid_planning()
         return generation
 
     async def _observe_busy(self, tx, binding, generation, frame, tasks):
+        tasks = [self._current_execution(task) for task in tasks]
         command_id = frame.get("busy_cmd_id", "")
         active = tuple(command for task in tasks for command in inflight_commands(task))
         tracked = any(command.command_id == command_id for command in active)
@@ -1247,25 +1428,27 @@ class TaskService:
                     await self._persist(tx, ChangeSet(changed))
                     await tx.append_event(task.task_id, TaskEvent("binding_isolated", {"reason_code": "UNTRACKED_EXECUTION"}))
 
-    async def on_robot_observation(self, binding, generation, frame):
+    async def on_robot_observation(self, binding, generation, frame, *, received_at=None):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or stored["connection_generation"] != generation:
                 return
             tasks = await tx.tasks_for_binding(binding)
-            await tx.update_observations(stored, generation, frame)
+            await tx.update_observations(stored, generation, frame, received_at=received_at)
             if not stored["enabled"]:
                 for task in tasks:
                     await self._abandon_task(tx, task, "ROBOT_DISABLED")
             else:
                 await self._observe_busy(tx, stored, generation, frame, tasks)
 
-    async def on_robot_disconnected(self, binding, generation):
+    async def on_robot_disconnected(self, binding, generation, *, execution=None):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or stored["connection_generation"] != generation:
                 return
             for task in await tx.tasks_for_binding(binding):
+                if execution and task.task_id == execution.task_id and task.version == execution.version:
+                    task = execution
                 await self._abandon_task(
                     tx, task, "COMMAND_CONNECTION_LOST" if stored["enabled"] else "ROBOT_DISABLED")
             await tx.update_observations(binding, generation, {"connected": False})
@@ -1284,6 +1467,8 @@ class TaskService:
             return False
         allocation = await tx.task_allocation(task)
         binding_id = allocation.robot_binding_id if allocation else (task.snapshot.robot_binding_id if task.snapshot else None)
+        if binding_id is None and task.state == "PLANNING":
+            binding_id = task.planning_robot_id
         if binding_id is None:
             return False
         binding = await tx.get_binding(task.customer_id, binding_id)
@@ -1296,12 +1481,18 @@ class TaskService:
         """End one current task; keep evidence and release only its exact allocation."""
         if task.state in TERMINAL_TASK_STATES:
             return
+        task = self._current_execution(task)
         uncertain = uncertain_execution(task).task
         ended = replace(uncertain, state="CANCELLED", reason_code=reason,
                         cancel_requested=True, resume_phase="", version=task.version + 1, error=task.error)
+        payload = {"reason_code": reason}
+        if reason == "RESTART_TASK_LOST" and task.plan:
+            outcomes = step_outcomes_at_restart(task, has_allocation=await tx.task_allocation(task) is not None)
+            payload["step_outcomes"] = outcomes
+            ended = replace(ended, restart_step_outcomes=outcomes)
         ended = stop_task(ended, reason, source="runtime", phase="recovery")
         await self._persist(tx, ChangeSet(ended))
-        await tx.append_event(task.task_id, TaskEvent("task_abandoned", {"reason_code": reason}))
+        await tx.append_event(task.task_id, TaskEvent("task_abandoned", payload))
         await self._release_allocation(tx, task)
 
     async def recover(self, deployment_id):
@@ -1316,9 +1507,18 @@ class TaskService:
     async def expire_commands(self, deployment_id):
         if self.command_timeout_seconds is None:
             return
+        expired = self.robot.expired_executions(self.command_timeout_seconds)
+        if not expired:
+            return
         async with self.store.system_unit_of_work() as tx:
-            for task_id in await tx.expired_task_ids(self.command_timeout_seconds):
-                task = await tx.load_task(task_id, for_update=True)
+            for original in expired:
+                task = await self._reload_execution(tx, original, for_update=True)
+                if not task.commands or task.commands[-1].command_id != original.commands[-1].command_id:
+                    continue
+                session = self._execution_session(task)
+                if session and session.has_pending_result(task.commands[-1].command_id):
+                    continue
+                task_id = task.task_id
                 change = uncertain_execution(task, reason="COMMAND_TIMEOUT", phase="timeout")
                 if change.task != task:
                     await self._persist(tx, change)
@@ -1336,7 +1536,8 @@ class TaskService:
             return denied("OWNERSHIP_UNAVAILABLE")
         async with self.store.system_unit_of_work() as tx:
             try:
-                task = await tx.load_task(command.task_id, for_update=True)
+                session = self.robot.session_for(command.customer_id, command.robot_binding_id, command.dispatch_generation)
+                task = await tx.load_task(command.task_id, for_update=True, live_task=session.execution if session else None)
             except NotFoundError:
                 return denied("TASK_CHANGED")
             allocation = await tx.task_allocation(task)
@@ -1352,14 +1553,14 @@ class TaskService:
             snapshot = await self.resources.snapshot(context, command.robot_binding_id)
             check = await self._check_plan(
                 task, context, task.plan, snapshot, "write", approvals,
-                require_fresh_approval=not plan_has_started(task),
+                require_fresh_approval=not plan_has_started(task, excluding=command.command_id),
             )
         except (PlanError, PreflightBlocked, DependencyUnavailable, PermissionError) as exc:
             return denied(exc)
         if check.authorization != "allow":
             return denied("AUTHORIZATION_" + check.authorization.upper())
         async with self.store.system_unit_of_work() as tx:
-            current = await tx.load_task(task.task_id, for_update=True)
+            current = await self._reload_execution(tx, task, for_update=True)
             if (current.version != task.version or current.cancel_requested or current.advancement_stopped
                     or current.state in EXECUTION_PAUSE_STATES):
                 return denied("TASK_CHANGED")
@@ -1378,7 +1579,7 @@ class TaskService:
                     and not current.plan.approval_bypass and not any(approval_covers(
                     evidence, customer_id=task.customer_id, plan_id=task.plan.plan_id, revision=task.plan.revision,
                     scope=tuple(step.step_id for step in task.plan.steps), policy_version=self.policy.version,
-                    now=datetime.now(timezone.utc), require_fresh=not plan_has_started(current))
+                    now=datetime.now(timezone.utc), require_fresh=not plan_has_started(current, excluding=command.command_id))
                     for evidence in latest)):
                 return denied("AUTHORIZATION_REQUIRED")
             if check.records[-1].rule_or_policy_version != self.policy.version:

@@ -15,6 +15,37 @@ def remaining_steps(task):
     return tuple(step for step in task.plan.steps if step.step_id not in resolved) if task.plan else ()
 
 
+def step_outcomes_at_restart(task, *, has_allocation):
+    """Describe the serial plan at restart without inventing commands or receipts."""
+    if not task.plan:
+        return {}
+    commands = {command.step_id: command for command in task.commands}
+    may_have_started = (task.state in {"RUNNING", "CANCEL_REQUESTED", "PAUSE_REQUESTED"}
+                        or (task.state == "BLOCKED" and has_allocation))
+    outcomes = {}
+    for step in task.plan.steps:
+        key = step.step_id
+        command = commands.get(key)
+        if command and command.evidence_conflict:
+            outcome = "CONFLICT"
+        elif command and command.outcome in {"SUCCEEDED", "FAILED"}:
+            outcome = command.outcome
+        elif key in task.completed:
+            outcome = "SUCCEEDED"
+        elif key in task.skipped_steps:
+            outcome = "SKIPPED"
+        elif command:
+            outcome = "NOT_SENT" if command.dispatch_state in {"NOT_SENT", "PREPARED"} else "RESULT_UNKNOWN"
+        elif may_have_started and (task.state != "PAUSE_REQUESTED" or key == task.pause_step_id):
+            outcome = "RESULT_UNKNOWN"
+        else:
+            outcome = "NOT_SENT"
+        outcomes[key] = outcome
+        if outcome != "SUCCEEDED" and key not in task.skipped_steps:
+            may_have_started = False
+    return outcomes
+
+
 def completed_state(task):
     return "COMPLETED_WITH_SKIPS" if task.skipped_steps else "SUCCEEDED"
 

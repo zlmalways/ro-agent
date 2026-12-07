@@ -547,6 +547,26 @@ body.chat-open main > header, body.chat-open main > section:not(#conversation) {
 #chat-access-note a { margin-inline: 3px; text-decoration: underline; }
 .task-description { color: var(--muted); }
 
+
+.fleet-workflows { margin: 20px 0; padding: 16px 0; border-block: 1px solid var(--line); }
+.fleet-workflows .heading h3 { margin: 0; }
+.workflow-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; }
+#workflow-pending { padding: 14px; margin-block: 12px; border-radius: 9px; background: var(--tint); }
+.workflow-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.workflow-actions [aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+.workflow-row + .workflow-row { border-top: 1px solid var(--line); }
+.workflow-row p { margin: 4px 0 0; overflow-wrap: anywhere; }
+#workflow-editor { width: min(560px, calc(100% - 24px)); max-height: 90dvh; padding: 22px; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); }
+#workflow-editor::backdrop { background: rgba(30,38,60,.32); }
+#workflow-controls { border: 0; margin: 0; padding: 0; min-width: 0; }
+#workflow-controls label { display: grid; gap: 4px; }
+.workflow-entry { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.workflow-entry label { flex: 1 1 130px; min-width: 0; }
+.workflow-entry select { font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 8px; width: 100%; }
+#workflow-steps { padding-left: 24px; overflow-wrap: anywhere; }
+#workflow-steps li { padding: 4px 0; }
+#workflow-steps button { padding: 2px 8px; margin-left: 6px; font-size: 13px; }
+
 .robot-list { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0; }
 .robot-list button { text-align:left; overflow-wrap:anywhere; }
 .robot-list button[aria-pressed="true"] { background:#eef0ff; border-color:#494fc1; color:#363ca6; }

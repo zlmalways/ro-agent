@@ -26,7 +26,7 @@ async def test_one_message_has_one_timestamp_and_first_report_can_plan(fleet,pos
             value=instant+timedelta(microseconds=len(calls))
             calls.append(value)
             return value
-    monkeypatch.setattr('robot_agent.adapters.postgres.datetime',AdvancingClock)
+    monkeypatch.setattr('robot_agent.adapters.dlv0.datetime',AdvancingClock)
     frame=dict(type='hello',robot_id='test-robot',skills=['move_to'],map='新地图',
                waypoint_names=['首次地点'],waypoints=1,preload='loaded',busy=False,nav_server_ready=True)
     if entry=='repeat_hello':

@@ -1,6 +1,6 @@
 """Explicit P0 substitutes. Not importable from production adapters or app assembly."""
 
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from copy import deepcopy
 import asyncio
 from uuid import uuid4
@@ -24,11 +24,16 @@ class MemoryTestStore:
     async def unit_of_work(self, context):
         async with self.lock:
             backup = deepcopy((self.tasks, self.request_keys, self.slots, self.events, self.decisions, self.robot_events))
-            try:
-                yield self
-            except BaseException:
-                self.tasks, self.request_keys, self.slots, self.events, self.decisions, self.robot_events = backup
-                raise
+            with ExitStack() as rollback:
+                committed = ExitStack()
+                self.on_rollback, self.on_commit = rollback.callback, committed.callback
+                try:
+                    yield self
+                except BaseException:
+                    self.tasks, self.request_keys, self.slots, self.events, self.decisions, self.robot_events = backup
+                    raise
+                rollback.pop_all()
+                committed.close()
 
     def system_unit_of_work(self):
         return self.unit_of_work(None)
@@ -36,7 +41,9 @@ class MemoryTestStore:
     async def insert_task(self, task):
         self.tasks[task.task_id] = deepcopy(task)
 
-    async def load_task(self, task_id, *, for_update=False, actor_scope=True):
+    async def load_task(self, task_id, *, for_update=False, actor_scope=True, live_task=None):
+        if live_task is not None and live_task.version == self.tasks[task_id].version:
+            return live_task
         return deepcopy(self.tasks[task_id])
 
     async def save_task(self, task):
@@ -69,7 +76,8 @@ class MemoryTestStore:
 
     async def tasks_for_binding(self, binding):
         return [deepcopy(task) for task in self.tasks.values() if task.customer_id == binding["customer_id"]
-                and task.snapshot is not None and task.snapshot.robot_binding_id == binding["binding_id"]]
+                and ((task.snapshot and task.snapshot.robot_binding_id == binding["binding_id"])
+                     or (task.state == "PLANNING" and task.planning_robot_id == binding["binding_id"]))]
 
     async def list_tasks(self):
         return deepcopy(list(self.tasks.values()))
@@ -132,8 +140,25 @@ class TestPlanner:
 
 
 class TestRobot:
+    def connected_robots(self, customer_id):
+        return {"test-binding": 1} if customer_id == "test-customer" else {}
+
     def __init__(self):
+        from robot_agent.adapters.dlv0 import RobotSession
         self.sent = []
+        self.session = RobotSession({}, 1, self.send, observations={"busy": {"value": False}})
+
+    def session_for(self, customer_id, binding_id, generation):
+        if self.connected_robots(customer_id).get(binding_id) == generation:
+            return self.session
+        return None
+
+    execution_session_for = session_for
+
+    def expired_executions(self, timeout):
+        from time import monotonic
+        started = self.session.dispatch_started_at
+        return [self.session.execution] if started is not None and started <= monotonic() - timeout else []
 
     async def send(self, command):
         self.sent.append(deepcopy(command))
@@ -181,8 +206,13 @@ class TestPolicy:
     async def can_approve(self, context, task):
         return context.customer_id == task.customer_id
 
+    async def can_control(self, context, task):
+        return ((context.customer_id, context.actor_kind, context.actor_id)
+                == (task.customer_id, task.actor_kind, task.actor_id))
+
     async def can_cancel(self, context, task):
-        return context.customer_id == task.customer_id and context.actor_id == task.actor_id
+        return await self.can_control(context, task)
+
     def __init__(self, result):
         self.result = result
 

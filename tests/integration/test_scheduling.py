@@ -1,5 +1,5 @@
 """Real PostgreSQL, production Resources/transport, explicitly simulated connections/model."""
-from tests.fixtures.submission import submit_and_plan, answer_and_plan
+from tests.fixtures.submission import submit_and_plan
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -24,7 +24,7 @@ async def fleet(postgres_store):
     service.store = postgres_store
     robot = Dlv0Robot(service=service, write_gate=service.ownership, max_frame_bytes=8192)
     resources = Resources(postgres_store, freshness_seconds=60, max_entries=100,
-                          connected_robots=robot.connected_robots)
+                          connected_robots=robot.connected_robots, reported_state=robot.reported_state)
     service.resources, service.robot = resources, robot
     bindings, sessions, frames = {}, {}, {}
     for label, customer, identifier in [('A', USER.customer_id, 'test-binding'),
@@ -89,7 +89,7 @@ async def test_offline_registration_and_other_customer_not_candidates(fleet):
 
 @pytest.mark.parametrize('excluded', ['disabled', 'isolated', 'old_generation', 'db_only'])
 async def test_unusable_or_stale_binding_excluded(fleet, postgres_store, excluded):
-    _, robot, resources, _, _, _, connect = fleet
+    service, robot, resources, _, _, frames, connect = fleet
     await connect('A')
     if excluded == 'disabled':
         await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='test-binding'")
@@ -99,7 +99,17 @@ async def test_unusable_or_stale_binding_excluded(fleet, postgres_store, exclude
         await postgres_store.pool.execute("UPDATE ra_robot_bindings SET connection_generation=connection_generation+1 WHERE binding_id='test-binding'")
     else:
         robot.sessions.clear()  # Stored connected=true survives, but there is no current WS.
-    assert await resources.online_robot_details(USER) == []
+    if excluded in {'disabled', 'isolated'}:
+        reason = 'ROBOT_DISABLED' if excluded == 'disabled' else 'ROBOT_ISOLATED'
+        with pytest.raises(DependencyUnavailable, match=reason):
+            await resources.online_robot_details(USER)
+        view = await submit_and_plan(service, USER, INPUT, excluded)
+        assert view.state == 'BLOCKED' and view.error['code'] == reason
+        await connect('B')
+        assert [s.robot_binding_id for s in await resources.online_robot_details(USER)] == ['binding-b']
+        assert not any(frames.values())
+    else:
+        assert await resources.online_robot_details(USER) == []
 
 
 @pytest.mark.parametrize('change', ['disconnect', 'reconnect'])
@@ -119,11 +129,9 @@ async def test_connection_change_during_read_does_not_return_old_candidate(fleet
 
 
 async def test_stale_navigation_is_not_made_ready_by_selection(fleet, postgres_store):
-    service, _, _, _, _, frames, connect = fleet
+    service, _, _, _, sessions, frames, connect = fleet
     await connect('A')
-    await postgres_store.pool.execute("""UPDATE ra_robot_bindings SET observations=
-        jsonb_set(observations, '{nav_server_ready,received_at}', to_jsonb('2000-01-01T00:00:00+00:00'::text))
-        WHERE binding_id='test-binding'""")
+    sessions['A'].observations['nav_server_ready']['received_at'] = '2000-01-01T00:00:00+00:00'
     view = await submit_and_plan(service, USER, INPUT, 'stale-nav')
     assert view.state == 'BLOCKED' and view.reason_code == 'READINESS_UNKNOWN'
     assert not any(frames.values())
@@ -163,7 +171,7 @@ async def test_clarification_reselects_and_saves_answer_once(fleet, postgres_sto
     service, robot, _, _, sessions, _, connect = fleet
     await connect('A')
     original = service.planner.plan
-    service.planner.plan = AsyncMock(return_value=CandidatePlan('clarify', question='去哪里？'))
+    service.planner.plan = AsyncMock(return_value=CandidatePlan('reply', text='去哪里？'))
     asked = await submit_and_plan(service, USER, INPUT, 'ask')
     await robot.unregister(sessions['A'])
     if answer_online != 'none':
@@ -171,15 +179,18 @@ async def test_clarification_reselects_and_saves_answer_once(fleet, postgres_sto
     if answer_online == 'both':
         await connect('A')
     service.planner.plan = AsyncMock(wraps=original)
-    answered = await answer_and_plan(service, USER, asked.task_id, asked.clarification_id, '桌边', asked.version, 'answer')
-    repeated = await answer_and_plan(service, USER, asked.task_id, asked.clarification_id, '桌边', asked.version, 'answer')
-    assert answered == repeated
+    assert asked.state == 'REPLIED'
+    answer = replace(INPUT, text='桌边')
+    accepted = await service.message(USER, asked.task_id, answer, 'answer')
+    await service.schedule_pending('test-deployment', task_id=accepted.turn_id)
+    repeated = await service.message(USER, asked.task_id, answer, 'answer')
+    assert repeated.task_id == asked.task_id and repeated.turn_id == accepted.turn_id != asked.turn_id
+    assert [m['content'] for m in repeated.messages if m['role'] == 'user'] == [INPUT.text, '桌边']
     async with postgres_store.system_unit_of_work() as tx:
-        stored = await tx.load_task(asked.task_id)
-    assert stored.answers == ('桌边',)
+        stored = await tx.load_task(repeated.turn_id)
     if answer_online == 'B':
         assert stored.snapshot.robot_binding_id == 'binding-b' and stored.state == 'READY'
-        assert service.planner.plan.call_args.args[1] == ['桌边']
+        assert service.planner.plan.call_args.args[0] == '桌边'
         assert service.planner.plan.await_count == 1
     else:
         assert stored.state == 'BLOCKED' and not stored.plan
@@ -216,7 +227,11 @@ async def test_a_unavailable_after_planning_is_not_replaced_by_b(fleet, change):
         await robot.handle(sessions['A'], dict(type='readiness', nav_server_ready=False))
     await service.dispatch_next('test-deployment')
     assert not any(frames.values())
-    assert (await service.get(USER, task.task_id)).state == 'BLOCKED'
+    result = await service.get(USER, task.task_id)
+    if change == 'disconnect':
+        assert (result.state, result.reason_code) == ('CANCELLED', 'COMMAND_CONNECTION_LOST')
+    else:
+        assert result.state == 'BLOCKED'
 
 
 async def test_missing_reader_fails_closed_and_database_failure_is_not_no_candidate(postgres_store):

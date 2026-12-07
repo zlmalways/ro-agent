@@ -1,12 +1,12 @@
 """Conversation controls derived from persisted execution facts."""
 from .transitions import (EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resume_execution,
-                          inflight_commands, remaining_steps)
+                          inflight_commands, is_abandoned, remaining_steps)
 
 ENDED = TERMINAL_TASK_STATES
 
 
 def conversation_interaction(task):
-    if task is None:
+    if task is None or is_abandoned(task):
         phase = "idle"
     elif task.state in EXECUTION_PAUSE_STATES and not task.advancement_stopped and not task.result_disputed:
         phase = "execution_paused" if task.state == "PAUSED" else "execution_stopping"
@@ -17,6 +17,8 @@ def conversation_interaction(task):
         phase = "idle"
     elif task.state == "NEEDS_CLARIFICATION":
         phase = "idle"
+    elif task.state == "WAITING_START":
+        phase = "waiting_start"
     elif task.state == "WAITING_APPROVAL":
         phase = "approval"
     elif task.state == "CANCEL_REQUESTED":
@@ -39,7 +41,7 @@ def conversation_interaction(task):
         "can_message": phase == "idle",
         "can_pause": phase == "planning" and cancellable,
         "can_decide": phase == "approval",
-        "can_stop": phase == "executing" and cancellable,
+        "can_stop": phase in {"executing", "waiting_start"} and cancellable,
         "can_stop_execution": bool(task and task.plan and task.snapshot and cancellable
                                    and not task.advancement_stopped and not task.result_disputed
                                    and task.state in {"READY", "RUNNING"}),

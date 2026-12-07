@@ -6,6 +6,9 @@ from .models import (
 )
 
 
+ROBOT_ACTION_CATALOG = ActionCatalog({"move_to": ("location",), "vla_skill": ("skill_id",)})
+
+
 def validate_plan(candidate: CandidatePlan, snapshot: ContextSnapshot, catalog: ActionCatalog, *,
                   model_output: bool = False) -> ValidationResult:
     # A fresh output is checked against the exact snapshot supplied to the model.

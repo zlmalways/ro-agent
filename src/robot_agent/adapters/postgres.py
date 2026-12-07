@@ -1,6 +1,7 @@
 """Short PostgreSQL transactions; state decisions belong to the application/domain."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -15,6 +16,15 @@ from robot_agent.domain.models import (
     Command, ConflictError, ContextSnapshot, NotFoundError, Plan, PlanStep, RobotAllocation, Task,
 )
 from robot_agent.domain.errors import make_error
+from robot_agent.domain.robot_report import record_observations
+
+
+# Live report payloads are read from the active command connection.
+_BINDING_COLUMNS = (
+    "customer_id, binding_id, wire_robot_id, credential_ref, allowed_capabilities, enabled, "
+    "connection_generation, isolation_reason, isolation_evidence_refs, version, approval_bypass, "
+    "approval_bypass_version, approval_bypass_updated_by, approval_bypass_updated_at"
+)
 
 
 def _json(value):
@@ -29,21 +39,6 @@ def _snapshot(value):
                               "valid_until": datetime.fromisoformat(value["valid_until"]) if value.get("valid_until") else None})
 
 
-def _record_observations(observations, generation, frame):
-    previous_map = observations.get("map", {}).get("value")
-    map_name = frame.get("map", previous_map)
-    if map_name != previous_map and "waypoint_names" in observations:
-        # A map-only change invalidates the old list, even if the robot switches back.
-        observations["waypoint_names"]["reported_map"] = None
-    instant = datetime.now(timezone.utc).isoformat()
-    for key, value in frame.items():
-        if key not in {"type", "robot_id"}:
-            evidence = {"value": value, "received_at": instant, "connection_generation": generation}
-            if key == "waypoint_names":
-                evidence["reported_map"] = map_name
-            observations[key] = evidence
-
-
 def is_storage_connection_error(exc):
     """Return whether an error means the database connection is unavailable.
 
@@ -53,12 +48,17 @@ def is_storage_connection_error(exc):
     """
     if isinstance(exc, (OSError, asyncpg.InterfaceError, asyncpg.InternalClientError)):
         return True
-    return isinstance(exc, asyncpg.PostgresError) and str(getattr(exc, "sqlstate", "")).startswith("08")
+    if not isinstance(exc, asyncpg.PostgresError):
+        return False
+    sqlstate = str(getattr(exc, "sqlstate", ""))
+    # PostgreSQL may reject connections while shutting down or starting back up.
+    return sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "57P03"}
 
 
 class PostgresStore:
     def __init__(self, pool, *, deployment_id):
         self.pool = pool
+        self._system_lock = asyncio.Lock()
         self.deployment_id = deployment_id
         self.write_available = True
 
@@ -90,9 +90,17 @@ class PostgresStore:
         # Serialize only short allocation/state transactions, never model or socket IO.
         # There need not be an allocation row yet; locking a missing row is not a lock.
         try:
-            async with self.pool.acquire() as connection, connection.transaction():
-                await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':ra-allocation', 0))")
-                yield SystemTaskTransaction(connection, None, self.deployment_id)
+            async with self._system_lock, self.pool.acquire() as connection:
+                with ExitStack() as rollback:
+                    async with connection.transaction():
+                        await connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':ra-allocation', 0))")
+                        tx = SystemTaskTransaction(connection, None, self.deployment_id)
+                        tx.on_rollback = rollback.callback
+                        committed = ExitStack()
+                        tx.on_commit = committed.callback
+                        yield tx
+                    rollback.pop_all()
+                    committed.close()
         except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError) as exc:
             self._storage_failed(exc)
             raise
@@ -532,7 +540,7 @@ class TaskTransaction:
                                       list(task.skipped_steps))
         self.loaded_versions[task.task_id] = task.version
 
-    async def load_task(self, task_id, *, for_update=False, actor_scope=True):
+    async def load_task(self, task_id, *, for_update=False, actor_scope=True, live_task=None):
         if self.read_only and for_update:
             raise ValueError("read snapshots cannot lock a task for writing")
         values = [task_id]
@@ -547,6 +555,11 @@ class TaskTransaction:
         row = await self.connection.fetchrow("SELECT * FROM ra_tasks WHERE task_id=$1" + scope + lock, *values)
         if row is None:
             raise NotFoundError("object not found")
+        # Authorize and lock the row before using the connection's current execution.
+        if (live_task is not None and live_task.task_id == task_id and live_task.customer_id == row["customer_id"]
+                and live_task.version == row["version"] and live_task.plan.plan_id == row["active_plan_id"]):
+            self.loaded_versions[task_id] = row["version"]
+            return live_task
         plan, snapshot = None, None
         if row["active_plan_id"]:
             record = await self.connection.fetchrow("SELECT * FROM ra_plans WHERE customer_id=$1 AND plan_id=$2",
@@ -565,8 +578,16 @@ class TaskTransaction:
         commands = tuple(Command(item["command_id"], item["task_id"], item["customer_id"], item["unit_id"],
                                  item["plan_id"], item["step_id"], item["binding_id"], item["wire_skill"],
                                  json.loads(item["wire_args"]), item["dispatch_generation"], item["dispatch_state"],
-                                 item["outcome"], item["evidence_conflict"], tuple(item["evidence_ids"]), item["owner_run_id"]) for item in records)
+                                 item["outcome"], item["evidence_conflict"], tuple(item["evidence_ids"]), item["owner_run_id"],
+                                 item["dispatch_started_at"], item["sent_at"], item["finished_at"]) for item in records)
         self.loaded_versions[task_id] = row["version"]
+        restart_outcomes = {}
+        if plan and row["reason_code"] == "RESTART_TASK_LOST":
+            stored = await self.connection.fetchval("""SELECT public_payload->'step_outcomes' FROM ra_task_events
+                WHERE customer_id=$1 AND task_id=$2 AND event_type='task_abandoned'
+                ORDER BY seq DESC LIMIT 1""", row["customer_id"], task_id)
+            if stored:
+                restart_outcomes = json.loads(stored)
         return Task(task_id, row["customer_id"], row["actor_kind"], row["actor_id"], row["goal_text"], row["state"],
                     row["reason_code"], row["version"], plan, snapshot, row["unit_id"], commands,
                     tuple(row["completed"]), row["clarification"], row["result_disputed"], row["clarification_id"], tuple(row["answers"]),
@@ -576,7 +597,8 @@ class TaskTransaction:
                     row["conversation_id"], row["turn_seq"],
                     pause_step_id=row["pause_step_id"], pause_command_id=row["pause_command_id"],
                     pause_result=json.loads(row["pause_result"]) if row["pause_result"] is not None else None,
-                    skipped_steps=tuple(row["skipped_steps"]))
+                    skipped_steps=tuple(row["skipped_steps"]), planning_robot_id=row["planning_robot_id"],
+                    planning_generation=row["planning_generation"], restart_step_outcomes=restart_outcomes)
 
     @staticmethod
     def _task_error(row):
@@ -613,7 +635,8 @@ class TaskTransaction:
                 completed=$4,clarification=$5,result_disputed=$6,cancel_requested=$7,resume_phase=$8,version=$9,updated_at=clock_timestamp(),
                 clarification_id=$10,answers=$11,error=$15::jsonb,
                 advancement_stopped=advancement_stopped OR $16,cancel_result=$17::jsonb,
-                pause_step_id=$18,pause_command_id=$19,pause_result=$20::jsonb,skipped_steps=$21
+                pause_step_id=$18,pause_command_id=$19,pause_result=$20::jsonb,skipped_steps=$21,
+                planning_robot_id=$22,planning_generation=$23
                 WHERE customer_id=$12 AND task_id=$13 AND version=$14
                 AND (NOT advancement_stopped OR $16)""", task.state, task.reason_code,
                 task.plan.plan_id if task.plan else None, list(task.completed), task.clarification, task.result_disputed,
@@ -621,7 +644,8 @@ class TaskTransaction:
                 task.customer_id, task.task_id, expected, _json(task.error) if task.error else None,
                 task.advancement_stopped, _json(task.cancel_result) if task.cancel_result else None,
                 task.pause_step_id, task.pause_command_id,
-                _json(task.pause_result) if task.pause_result is not None else None, list(task.skipped_steps))
+                _json(task.pause_result) if task.pause_result is not None else None, list(task.skipped_steps),
+                task.planning_robot_id, task.planning_generation)
             if status != "UPDATE 1":
                 raise ConflictError("task version changed")
             if task.plan:
@@ -640,7 +664,8 @@ class TaskTransaction:
                     WHERE ra_units.version=$9""", task.customer_id, task.unit_id, task.task_id, task.plan.plan_id,
                     task.snapshot.robot_binding_id, task.state, next_step, task.version, expected)
             for command in task.commands:
-                await self._save_command(command)
+                if command.outcome in {"SUCCEEDED", "FAILED", "RESULT_UNKNOWN"} or command.dispatch_state == "NOT_SENT":
+                    await self._save_command(command)
         self.loaded_versions[task.task_id] = task.version
 
     async def _save_command(self, command):
@@ -653,24 +678,30 @@ class TaskTransaction:
                          "wire_skill": command.wire_skill}
             if any(original[key] != value for key, value in immutable.items()) or json.loads(original["wire_args"]) != dict(command.wire_args):
                 raise ConflictError("command wire content is immutable")
+            if ((original["dispatch_state"], original["outcome"], original["evidence_conflict"],
+                 tuple(original["evidence_ids"]), original["dispatch_generation"], original["owner_run_id"]) ==
+                    (command.dispatch_state, command.outcome, command.evidence_conflict, command.evidence_ids,
+                     command.dispatch_generation, command.owner_run_id)):
+                return
             if (original["dispatch_generation"], original["owner_run_id"]) != (command.dispatch_generation, command.owner_run_id):
                 if original["dispatch_state"] != "PREPARED" or command.dispatch_state != "DISPATCHING":
                     raise ConflictError("attempt ownership is immutable")
             await self.connection.execute("""UPDATE ra_commands SET dispatch_state=$1,outcome=$2,evidence_conflict=$3,
                 evidence_ids=$4,version=version+1,dispatch_generation=$8,owner_run_id=$9,
-                sent_at=CASE WHEN $1='SENT' THEN coalesce(sent_at,clock_timestamp()) ELSE sent_at END,
-                finished_at=CASE WHEN $2 IN ('SUCCEEDED','FAILED') THEN coalesce(finished_at,clock_timestamp()) ELSE finished_at END,
-                dispatch_started_at=CASE WHEN $1='DISPATCHING' THEN coalesce(dispatch_started_at,clock_timestamp()) ELSE dispatch_started_at END
+                sent_at=coalesce(sent_at,$10), finished_at=coalesce(finished_at,$11),
+                dispatch_started_at=coalesce(dispatch_started_at,$12)
                 WHERE customer_id=$5 AND command_id=$6 AND version=$7""", command.dispatch_state, command.outcome,
                 command.evidence_conflict, list(command.evidence_ids), command.customer_id, command.command_id, original["version"],
-                command.dispatch_generation, command.owner_run_id)
+                command.dispatch_generation, command.owner_run_id, command.sent_at, command.finished_at,
+                command.dispatch_started_at)
         else:
             await self.connection.execute("""INSERT INTO ra_commands (customer_id,command_id,task_id,unit_id,plan_id,
-                binding_id,step_id,wire_skill,wire_args,dispatch_generation,dispatch_state,outcome,evidence_conflict,evidence_ids,owner_run_id,dispatch_started_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,CASE WHEN $11='DISPATCHING' THEN clock_timestamp() ELSE NULL END)""", command.customer_id,
+                binding_id,step_id,wire_skill,wire_args,dispatch_generation,dispatch_state,outcome,evidence_conflict,evidence_ids,owner_run_id,dispatch_started_at,sent_at,finished_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,$18)""", command.customer_id,
                 command.command_id, command.task_id, command.unit_id, command.plan_id, command.robot_binding_id,
                 command.step_id, command.wire_skill, wire_json, command.dispatch_generation, command.dispatch_state,
-                command.outcome, command.evidence_conflict, list(command.evidence_ids), command.owner_run_id)
+                command.outcome, command.evidence_conflict, list(command.evidence_ids), command.owner_run_id,
+                command.dispatch_started_at, command.sent_at, command.finished_at)
 
     async def apply_changes(self, changes):
         await self.save_task(changes.task)
@@ -759,8 +790,8 @@ class SystemTaskTransaction(TaskTransaction):
         return [await self.load_task(row["task_id"]) for row in task_ids]
 
     async def find_event_task(self, event):
-        task_id = await self.connection.fetchval("SELECT task_id FROM ra_commands WHERE customer_id=$1 AND command_id=$2",
-                                                  event.customer_id, event.cmd_id)
+        task_id = await self.connection.fetchval("SELECT task_id FROM ra_commands WHERE customer_id=$1 AND command_id=$2 AND binding_id=$3",
+                                                  event.customer_id, event.cmd_id, event.robot_binding_id)
         return await self.load_task(task_id, for_update=True) if task_id else None
 
     @staticmethod
@@ -799,9 +830,65 @@ class SystemTaskTransaction(TaskTransaction):
         return RobotAllocation(task.customer_id, task.task_id, snapshot.robot_binding_id, snapshot, allocation_id)
 
     async def get_binding(self, customer_id, binding_id):
-        row = await self.connection.fetchrow("SELECT * FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2",
+        row = await self.connection.fetchrow(f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2",
                                              customer_id, binding_id)
         return dict(row) if row else None
+
+    async def workflow_holder(self, context, binding_id):
+        # The fleet polls this per robot. Read the pending plan only for its owner;
+        # running tasks do not need command histories or allocation snapshots here.
+        return await self.connection.fetchrow("""
+            SELECT t.task_id, t.version, t.goal_text,
+                   CASE WHEN t.state='WAITING_START' AND t.actor_id=$3 AND t.actor_kind=$4
+                        THEN p.steps END AS pending_steps
+            FROM ra_execution_guard g JOIN ra_tasks t
+                ON (t.customer_id,t.task_id)=(g.customer_id,g.task_id)
+            LEFT JOIN ra_plans p ON (p.customer_id,p.plan_id)=(t.customer_id,t.active_plan_id)
+            WHERE g.customer_id=$1 AND g.binding_id=$2""", context.customer_id, binding_id,
+            context.actor_id, context.actor_kind)
+
+    async def workflow_waiters(self, customer_id, binding_id):
+        # Plans are pinned to their unit's robot. A queued task without a plan
+        # competes only if ordinary scheduling would select this particular robot.
+        return await self.connection.fetchrow("""
+            SELECT EXISTS (SELECT 1 FROM ra_tasks t JOIN ra_units u
+                    ON (u.customer_id,u.task_id,u.plan_id)=(t.customer_id,t.task_id,t.active_plan_id)
+                    WHERE t.customer_id=$1 AND u.binding_id=$2 AND t.state IN ('QUEUED','READY','RUNNING')
+                      AND NOT (t.cancel_requested OR t.result_disputed OR t.advancement_stopped)) AS bound,
+                   EXISTS (SELECT 1 FROM ra_tasks t WHERE t.customer_id=$1 AND t.state='QUEUED'
+                      AND t.active_plan_id IS NULL
+                      AND NOT (t.cancel_requested OR t.result_disputed OR t.advancement_stopped)) AS unbound
+            """, customer_id, binding_id)
+
+    async def get_robot_workflow(self, customer_id, binding_id, workflow_id):
+        row = await self.connection.fetchrow(
+            """SELECT name, steps, version FROM ra_robot_workflows
+               WHERE customer_id=$1 AND binding_id=$2 AND workflow_id=$3""", customer_id, binding_id, workflow_id)
+        return {**row, "steps": json.loads(row["steps"])} if row else None
+
+    async def list_robot_workflows(self, customer_id, binding_id):
+        rows = await self.connection.fetch(
+            """SELECT workflow_id, name, steps, version FROM ra_robot_workflows
+               WHERE customer_id=$1 AND binding_id=$2 ORDER BY name, workflow_id""", customer_id, binding_id)
+        return [{**row, "steps": json.loads(row["steps"])} for row in rows]
+
+    async def save_robot_workflow(self, customer_id, binding_id, workflow_id, name, steps, expected_version):
+        values = (customer_id, binding_id, workflow_id, name, _json(steps))
+        try:
+            if expected_version is None:
+                version = await self.connection.fetchval(
+                    """INSERT INTO ra_robot_workflows (customer_id, binding_id, workflow_id, name, steps)
+                       VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING version""", *values)
+            else:
+                version = await self.connection.fetchval(
+                    """UPDATE ra_robot_workflows SET name=$4, steps=$5::jsonb, version=version+1
+                       WHERE customer_id=$1 AND binding_id=$2 AND workflow_id=$3 AND version=$6
+                       RETURNING version""", *values, expected_version)
+        except asyncpg.UniqueViolationError:
+            raise ConflictError("这台机器人已有同名方案，请换一个名称。") from None
+        if version is None:
+            raise ConflictError("方案已变化，请重新打开最新方案后再编辑。")
+        return {"workflow_id": workflow_id, "name": name, "steps": steps, "version": version}
 
     async def provision_binding(self, value):
         existing = await self.get_binding(value["customer_id"], value["binding_id"])
@@ -825,7 +912,7 @@ class SystemTaskTransaction(TaskTransaction):
         return dict(row)
 
     async def customer_bindings(self, customer_id, *, include_disabled=False):
-        rows = await self.connection.fetch("SELECT * FROM ra_robot_bindings WHERE customer_id=$1 AND ($2 OR enabled=true) ORDER BY binding_id",
+        rows = await self.connection.fetch(f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND ($2 OR enabled=true) ORDER BY binding_id",
                                            customer_id, include_disabled)
         return [dict(row) for row in rows]
 
@@ -849,21 +936,23 @@ class SystemTaskTransaction(TaskTransaction):
             WHERE h.customer_id=$1 AND h.binding_id=$2 AND h.kind=$3""", customer_id, binding_id, kind)
         return {"revision": row["revision"], "entries": json.loads(row["payload"])} if row else None
 
-    async def activate_binding(self, binding, frame):
+    async def activate_binding(self, binding, frame, *, received_at=None):
         generation = binding["connection_generation"] + 1
         observations = {}
-        _record_observations(observations, generation, {**frame, "connected": True})
+        record_observations(observations, generation, {**frame, "connected": True}, received_at or datetime.now(timezone.utc))
         await self.connection.execute("""UPDATE ra_robot_bindings SET connection_generation=$1,observations=$2::jsonb,
             version=version+1 WHERE customer_id=$3 AND binding_id=$4 AND version=$5""", generation, _json(observations),
             binding["customer_id"], binding["binding_id"], binding["version"])
         return generation
 
-    async def update_observations(self, binding, generation, frame):
-        stored = await self.get_binding(binding["customer_id"], binding["binding_id"])
-        if stored is None or stored["connection_generation"] != generation:
+    async def update_observations(self, binding, generation, frame, *, received_at=None):
+        raw = await self.connection.fetchval(
+            "SELECT observations FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2 AND connection_generation=$3",
+            binding["customer_id"], binding["binding_id"], generation)
+        if raw is None:
             return
-        observations = json.loads(stored["observations"])
-        _record_observations(observations, generation, frame)
+        observations = json.loads(raw)
+        record_observations(observations, generation, frame, received_at or datetime.now(timezone.utc))
         # Readiness/telemetry is live evidence, not a change to the execution
         # context.  ``version`` is used by planning/dispatch revalidation and
         # must only move when capabilities, policy, resources, or connection
@@ -881,7 +970,8 @@ class SystemTaskTransaction(TaskTransaction):
 
     async def tasks_for_binding(self, binding):
         rows = await self.connection.fetch("""SELECT t.task_id FROM ra_tasks t WHERE t.customer_id=$1 AND (
-            EXISTS (SELECT 1 FROM ra_units u WHERE u.customer_id=t.customer_id AND u.task_id=t.task_id AND u.binding_id=$2)
+            (t.state='PLANNING' AND t.planning_robot_id=$2)
+            OR EXISTS (SELECT 1 FROM ra_units u WHERE u.customer_id=t.customer_id AND u.task_id=t.task_id AND u.binding_id=$2)
             OR EXISTS (SELECT 1 FROM ra_execution_guard g WHERE g.customer_id=t.customer_id AND g.task_id=t.task_id AND g.binding_id=$2))
             ORDER BY t.task_id FOR UPDATE OF t""",
             binding["customer_id"], binding["binding_id"])
@@ -892,12 +982,6 @@ class SystemTaskTransaction(TaskTransaction):
             connection_generation,event_type,received_at,payload) VALUES ($1,$2,$3,$4,'diagnostic',clock_timestamp(),$5::jsonb)
             ON CONFLICT (customer_id,event_id) DO NOTHING""", binding["customer_id"], event_id, binding["binding_id"],
             generation, _json(frame))
-
-    async def expired_task_ids(self, timeout_seconds):
-        rows = await self.connection.fetch("""SELECT DISTINCT task_id FROM ra_commands WHERE dispatch_state IN ('DISPATCHING','SENT')
-            AND outcome IN ('NONE','RUNNING') AND dispatch_started_at < clock_timestamp() - $1::double precision * interval '1 second'
-            ORDER BY task_id""", timeout_seconds)
-        return [row["task_id"] for row in rows]
 
     async def release_allocation(self, allocation):
         if not allocation.allocation_id:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeepLeap · 机器人控制台</title>
-  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=20261115-robot-approval">
+  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=fleet-workflows-1">
 </head>
 <body>
   <aside class="rail">
@@ -47,6 +47,29 @@
       <form id="lookup-form" class="card inline"><label>任务编号<input id="lookup" required></label><button>查询任务</button></form></section>
     <section id="robots" hidden><div class="card"><div class="heading"><h2>机器人资料</h2><button id="refresh-robot" class="quiet">刷新资料</button></div>
       <p class="hint">选择机器人查看资料，不会改变任务的执行机器人。</p><div id="robot-list" class="robot-list" aria-label="已登记机器人"></div>
+      <section id="workflows" class="fleet-workflows" aria-labelledby="workflow-title" hidden>
+        <div class="heading"><h3 id="workflow-title">预设工作流</h3><button type="button" id="workflow-new" class="quiet">＋ 新建工作流</button></div>
+        <div id="workflow-pending" hidden><strong id="workflow-held-name"></strong>
+          <p>已占用，等待开始</p><ol id="workflow-held-steps"></ol>
+          <button id="workflow-start" type="button">开始执行</button>
+          <button id="workflow-release" type="button" class="quiet">取消占用</button></div>
+        <p id="workflow-selection-status" role="status" class="hint"></p>
+        <div id="workflow-list"></div><p id="workflow-status" class="hint" role="status"></p>
+      </section>
+      <dialog id="workflow-editor" aria-labelledby="workflow-editor-title">
+        <form id="workflow-form"><fieldset id="workflow-controls">
+          <div class="heading"><h2 id="workflow-editor-title">新建工作流</h2><button type="button" class="quiet" id="workflow-close">关闭</button></div>
+          <p id="workflow-robot" class="hint"></p>
+          <label>工作流名称<input id="workflow-name" autocomplete="off" maxlength="60" required></label>
+          <h3>动作顺序</h3><ol id="workflow-steps"></ol>
+          <div class="workflow-entry">
+            <label>原子能力<select id="workflow-action"></select></label>
+            <label><span id="workflow-target-label">目标地点</span><select id="workflow-target"></select></label>
+            <button type="button" class="quiet" id="workflow-confirm">确认这一步</button>
+          </div>
+          <p id="workflow-editor-status" role="status"></p><button id="workflow-save">保存工作流</button>
+        </fieldset></form>
+      </dialog>
       <section id="robot-approval" class="robot-approval" aria-labelledby="robot-approval-title" hidden>
         <div class="robot-approval-row">
           <div class="robot-approval-copy"><h3 id="robot-approval-title">免审批执行</h3><p id="robot-approval-target" class="hint"></p></div>
@@ -95,5 +118,6 @@
     </section>
   </main>
   <p id="task-alert" class="task-notification" role="status" aria-live="polite"></p>
-  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=20261111-execution-pause" defer></script><script src="/client/app.js?v=20261116-planning-repair" defer></script>
+  <script src="/client/workflows.js?v=fleet-reservation-1" defer></script>
+  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=20261111-execution-pause" defer></script><script src="/client/app.js?v=fleet-reservation-1" defer></script>
 </body></html>

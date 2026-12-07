@@ -71,7 +71,7 @@ async def test_missing_credentials_and_restart_do_not_clear_other_restrictions(
             headers={"Authorization": "Bearer web"},
         ) as web:
             detail = (await web.get("/api/robot-agent/robots/binding-b")).json()
-            assert set(detail["robot"]["issues"]) == {"DISABLED", "ISOLATED", "REPORT_INVALID", "OFFLINE"}
+            assert set(detail["robot"]["issues"]) == {"DISABLED", "ISOLATED", "OFFLINE"}
             assert detail["snapshot"] is None
 
 
@@ -167,7 +167,7 @@ async def test_browser_robot_switch_late_reply_failure_and_history(configuration
         robot_link(app, base),
     ):
         async with robot_link(app, base, name="robot-b", token="device-b", binding="binding-b"):
-            pass  # B's report remains as history after disconnect.
+            pass  # The disconnected robot stays listed without a live report.
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(channel="msedge")
             try:
@@ -201,13 +201,14 @@ async def test_browser_robot_switch_late_reply_failure_and_history(configuration
                 await page.unroute_all(behavior="wait")
                 await expect(page.locator("#robot-fields")).not_to_contain_text("B的地点")
                 await page.locator('[data-binding-id="binding-b"]').click()
-                await expect(page.locator("#robot-fields")).to_contain_text("B的地点")
-                await expect(page.locator("#robot-fields")).to_contain_text("历史上报航点")
+                await expect(page.locator("#robot-fields")).to_contain_text("离线")
+                await expect(page.locator("#robot-fields")).not_to_contain_text("B的地点")
+                await expect(page.locator("#robot-fields")).not_to_contain_text("历史上报航点")
                 await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
                 await page.screenshot(path=str(tmp_path / "fleet-offline-history.png"), full_page=True)
                 await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,value}','7') WHERE binding_id='binding-b'")
                 await page.locator("#refresh-robot").click()
-                await expect(page.locator("#robot-fields")).to_contain_text("上报资料有误")
+                await expect(page.locator("#robot-fields")).not_to_contain_text("上报资料有误")
                 await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
                 # A recovered list is not enough: until details return, no stale ready display.
                 await page.route("**/api/robot-agent/robots/test-binding", lambda route: route.abort())

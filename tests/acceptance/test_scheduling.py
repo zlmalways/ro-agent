@@ -42,7 +42,8 @@ async def platform(configuration, store, tmp_path, *, execute=False, model_hook=
     @model.post('/chat/completions')
     async def propose(request: Request):
         payload = await request.json()
-        context = json.loads(payload['messages'][-1]['content'])
+        system = payload['messages'][0]['content']
+        context = json.loads(system.split('\n当前机器人资料：', 1)[1])['robot_context']
         prompts.append(context)
         override = await model_hook(context) if model_hook else None
         candidate = override if override is not None else {'outcome': 'plan', 'steps': [{'step_id': 's1', 'action': 'move_to',
@@ -215,6 +216,62 @@ async def test_formal_restart_never_resends_unknown_command(configuration, postg
             ended = (await web.get('/api/robot-agent/tasks/' + identifier)).json()
             assert ended['state'] == 'CANCELLED' and ended['reason_code'] == 'RESTART_TASK_LOST'
             assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_commands') == 1
+
+
+async def test_planner_timeout_is_visible_and_next_task_completes(configuration, postgres_store, tmp_path, caplog):
+    # Local model endpoint deliberately withholds the first response until the HTTP client times out.
+    release_first = asyncio.Event()
+    calls = 0
+
+    async def model_response(context):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await release_first.wait()
+
+    async with platform(configuration, postgres_store, tmp_path, execute=True, model_hook=model_response,
+                        environment_extra={'GPT_TIMEOUT_S': '1'}) as (app, base, web, _):
+        async with robot_link(app, base) as robot, async_playwright() as pw:
+            browser = await pw.chromium.launch(channel='msedge')
+            try:
+                page = await browser.new_page()
+                await page.goto(str(web.base_url))
+                await page.get_by_role('link', name='设置').click()
+                await page.get_by_label('访问凭据').fill('web')
+                await page.get_by_role('button', name='连接服务').click()
+                await expect(page.locator('#connection-status')).to_contain_text('已连接')
+
+                async def send(text):
+                    await page.locator('#sidebar-new').click()
+                    await page.get_by_label('任务指令').fill(text)
+                    async with page.expect_response(lambda r: r.url.endswith('/messages')) as sent:
+                        await page.locator('#send').click()
+                    response = await sent.value
+                    assert response.status == 202
+                    return (await response.json())['task_id']
+
+                a = await send('任务 A：去研发桌一')
+                await expect(page.locator('#task-error-card')).to_contain_text('模型接口请求超时')
+                release_first.set()
+                failed = (await web.get('/api/robot-agent/tasks/' + a)).json()
+                assert failed['error']['code'] == 'PLANNER_TIMEOUT'
+                assert failed['error']['execution_status'] == 'NOT_SENT'
+                assert failed['result_summary'] == []
+                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_commands') == 0
+
+                b = await send('任务 B：去研发桌一')
+                command = json.loads(await asyncio.wait_for(robot.recv(), 8))
+                assert command['type'] == 'command' and command['args'] == {'location': '研发桌一'}
+                await robot.send(json.dumps({'type': 'cmd_status', 'cmd_id': command['cmd_id'], 'state': 'succeeded'}))
+                done = await wait_for_task(web, b, states={'SUCCEEDED'})
+                assert done['result_summary'][0]['command_id'] == command['cmd_id']
+                await expect(page.locator('#status')).to_have_text('已完成')
+                assert calls == 2
+                assert any(r.name == 'robot_agent.runtime' and 'PLANNER_TIMEOUT' in r.getMessage()
+                           for r in caplog.records)
+            finally:
+                release_first.set()
+                await browser.close()
 
 
 async def test_connected_robot_does_not_hide_real_model_failure(configuration, postgres_store, tmp_path):

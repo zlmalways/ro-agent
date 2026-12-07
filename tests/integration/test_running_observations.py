@@ -79,9 +79,7 @@ async def test_newest_state_is_checked_after_current_command_finishes(fleet, pos
     if restriction == 'authorization':
         service.policy.result = 'deny'
     elif restriction == 'expired':
-        await postgres_store.pool.execute("""UPDATE ra_robot_bindings SET observations=
-            jsonb_set(observations, '{brain_server_ready,received_at}',
-                      to_jsonb('2000-01-01T00:00:00+00:00'::text)) WHERE binding_id='test-binding'""")
+        sessions['A'].observations['brain_server_ready']['received_at'] = '2000-01-01T00:00:00+00:00'
     else:
         values = {'navigation': {'nav_server_ready': False}, 'brain': {'brain_server_ready': False},
                   'place': {'waypoint_names': ['different']}, 'skill': {'brain_skills': []}}

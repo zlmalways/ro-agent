@@ -6,6 +6,8 @@ import asyncio
 import asyncpg
 import pytest
 
+from robot_agent.adapters.dlv0 import Dlv0Robot
+from tests.integration.test_robot_ws import connect_session
 from robot_agent.domain.models import ConflictError, RobotEvent, TaskInput, TrustedContext
 
 
@@ -30,19 +32,21 @@ async def install_deferred_failure(store, condition):
     """)
 
 
-@pytest.mark.parametrize("dispatch_state", ["PREPARED", "DISPATCHING"])
-async def test_failed_commit_never_sends(persisted_service, postgres_store, dispatch_state):
+@pytest.mark.parametrize(("report", "outcome"), [("pending", "NONE"), ("running", "RUNNING")])
+async def test_inflight_command_is_live_until_result(persisted_service, postgres_store, report, outcome):
     service, robot = persisted_service
     view = await submit_and_plan(service, CONTEXT, INPUT, "key")
-    await install_deferred_failure(postgres_store, f"NEW.dispatch_state = '{dispatch_state}'")
-    with pytest.raises(asyncpg.CheckViolationError, match="test commit rejected"):
-        await service.dispatch_next("test-deployment")
-    assert robot.sent == []
-    count = await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands WHERE dispatch_state = 'DISPATCHING'")
-    assert count == 0
-    if dispatch_state == "PREPARED":
-        assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
-        assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == view.task_id
+    await service.dispatch_next("test-deployment")
+    command, = robot.sent
+    await service.on_robot_event(RobotEvent("progress", CONTEXT.customer_id, "test-binding", 1,
+                                           command.command_id, report))
+    await service.dispatch_next("test-deployment")
+    live = await service.get(CONTEXT, view.task_id)
+    assert robot.sent == [command]
+    assert [(c["command_id"], c["outcome"]) for c in live.result_summary] == [(command.command_id, outcome)]
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_robot_events") == 0
+    assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == view.task_id
 
 
 async def test_terminal_updates_atomically(persisted_service, postgres_store):
@@ -80,12 +84,45 @@ async def test_failed_terminal_commit_leaves_no_partial_result(persisted_service
     assert await postgres_store.pool.fetchval("SELECT next_step_id FROM ra_units") == "s1"
 
 
+async def test_one_receipt_retries_only_its_result(persisted_service, postgres_store):
+    service, _ = persisted_service
+    robot = Dlv0Robot(service=service, write_gate=service.ownership, max_frame_bytes=8192)
+    service.robot = robot
+    session, frames = await connect_session(robot, busy=False)
+    try:
+        await submit_and_plan(service, CONTEXT, INPUT, "key")
+        await service.dispatch_next("test-deployment")
+        first, = frames
+        assert first["skill"] == "move_to"
+        await install_deferred_failure(postgres_store, "NEW.outcome = 'SUCCEEDED'")
+        await robot.handle(session, {"type": "cmd_status", "cmd_id": first["cmd_id"], "state": "succeeded"})
+        assert session.has_pending_result(first["cmd_id"])
+        await service.dispatch_next("test-deployment")
+        assert frames == [first]
+        assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
+        assert await postgres_store.pool.fetchval("SELECT next_step_id FROM ra_units") == "s1"
+
+        await postgres_store.pool.execute("DROP TRIGGER test_command_commit ON ra_commands")
+        async with asyncio.timeout(5):
+            while session.has_pending_result(first["cmd_id"]):
+                await asyncio.sleep(0.02)
+        rows = await postgres_store.pool.fetch("SELECT command_id,outcome FROM ra_commands")
+        assert [tuple(row) for row in rows] == [(first["cmd_id"], "SUCCEEDED")]
+        assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_robot_events") == 1
+        await service.dispatch_next("test-deployment")
+        await service.dispatch_next("test-deployment")
+        assert [frame["skill"] for frame in frames] == ["move_to", "vla_skill"]
+    finally:
+        await robot.close()
+        await robot.unregister(session)
+
+
 async def test_concurrent_dispatch_creates_one_command(persisted_service, postgres_store):
     service, robot = persisted_service
     await submit_and_plan(service, CONTEXT, INPUT, "key")
     await asyncio.gather(service.dispatch_next("test-deployment"), service.dispatch_next("test-deployment"))
     assert len(robot.sent) == 1
-    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 1
+    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard WHERE task_id IS NOT NULL") == 1
 
 
@@ -124,19 +161,23 @@ async def test_event_id_cannot_be_reused_for_different_result(persisted_service,
     await service.dispatch_next("test-deployment")
     command = robot.sent[0]
     await service.on_robot_event(RobotEvent("same-id", CONTEXT.customer_id, "test-binding", 1,
-                                          command.command_id, "running"))
+                                          command.command_id, "succeeded"))
     before = await service.get(CONTEXT, view.task_id)
     with pytest.raises(ConflictError):
         await service.on_robot_event(RobotEvent("same-id", CONTEXT.customer_id, "test-binding", 1,
-                                              command.command_id, "succeeded"))
+                                              command.command_id, "failed"))
     assert await service.get(CONTEXT, view.task_id) == before
-    assert await postgres_store.pool.fetchval("SELECT payload->>'state' FROM ra_robot_events WHERE event_id='same-id'") == "running"
+    assert await postgres_store.pool.fetchval("SELECT payload->>'state' FROM ra_robot_events WHERE event_id='same-id'") == "succeeded"
 
 
 async def test_command_wire_is_immutable_in_database(persisted_service, postgres_store):
     service, robot = persisted_service
     await submit_and_plan(service, CONTEXT, INPUT, "key")
     await service.dispatch_next("test-deployment")
+    command, = robot.sent
+    await service.on_robot_event(RobotEvent("result-1", CONTEXT.customer_id, "test-binding", 1,
+                                           command.command_id, "succeeded"))
+    assert await postgres_store.pool.fetchval("SELECT command_id FROM ra_commands") == command.command_id
     with pytest.raises(asyncpg.CheckViolationError):
         await postgres_store.pool.execute("UPDATE ra_commands SET wire_args='{}'::jsonb")
     assert robot.sent[0].wire_args == {"location": "test-table"}

@@ -219,6 +219,9 @@ class Command:
     evidence_conflict: bool = False
     evidence_ids: tuple[str, ...] = ()
     owner_run_id: str = ""
+    dispatch_started_at: datetime | None = None
+    sent_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +300,10 @@ class Task:
     pause_result: Mapping[str, Any] | None = None
     # User-skipped steps are not successful robot execution evidence.
     skipped_steps: tuple[str, ...] = ()
+    planning_robot_id: str | None = None
+    planning_generation: int | None = None
+    # Snapshot recorded by startup recovery, independent of later robot receipts.
+    restart_step_outcomes: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ from dataclasses import asdict
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from robot_agent.domain.models import ConflictError, DependencyUnavailable, PlanError
+from robot_agent.domain.models import ConflictError, DependencyUnavailable, NotFoundError, PlanError, PreflightBlocked
 
 
 router = APIRouter()
@@ -16,6 +16,27 @@ class ResourceInput(BaseModel):
     entries: dict[str, str]
     source_refs: list[str]
     base_version: int
+
+
+class WorkflowStepInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: str
+    args: dict[str, str]
+
+
+class WorkflowInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=60)
+    steps: list[WorkflowStepInput] = Field(min_length=1)
+
+
+class WorkflowSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(strict=True, ge=1)
+
+
+class WorkflowEdit(WorkflowInput):
+    expected_version: int = Field(strict=True, ge=1)
 
 
 class RobotApprovalInput(BaseModel):
@@ -86,6 +107,91 @@ async def list_robots(request: Request):
     if request.app.state.resources is None:
         raise DependencyUnavailable("RESOURCES_UNAVAILABLE")
     return [asdict(row) for row in await request.app.state.resources.list_robots(context)]
+
+
+@router.get("/api/robot-agent/robots/{binding_id}/workflow-availability")
+async def workflow_availability(binding_id: str, request: Request):
+    context = await web_context(request)
+    if request.app.state.service is None:
+        raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+    try:
+        return await request.app.state.service.workflow_availability(context, binding_id)
+    except NotFoundError:
+        raise HTTPException(404, "NOT_FOUND") from None
+
+
+@router.post("/api/robot-agent/robots/{binding_id}/workflows/{workflow_id}/reserve")
+async def reserve_workflow(binding_id: str, workflow_id: str, body: WorkflowSelection, request: Request):
+    context = await web_context(request)
+    if request.app.state.service is None:
+        raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+    try:
+        return await request.app.state.service.reserve_workflow(
+            context, binding_id, workflow_id, body.expected_version, request.headers.get("idempotency-key", ""))
+    except NotFoundError:
+        raise HTTPException(404, "NOT_FOUND") from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post("/api/robot-agent/robots/{binding_id}/workflow-tasks/{task_id}/start", status_code=202)
+async def start_workflow(binding_id: str, task_id: str, body: WorkflowSelection, request: Request):
+    context = await web_context(request)
+    if request.app.state.service is None:
+        raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+    try:
+        return await request.app.state.service.start_workflow(
+            context, binding_id, task_id, body.expected_version, request.headers.get("idempotency-key", ""))
+    except NotFoundError:
+        raise HTTPException(404, "NOT_FOUND") from None
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except PreflightBlocked as exc:
+        raise HTTPException(503, str(exc)) from None
+
+
+@router.get("/api/robot-agent/robots/{binding_id}/workflows")
+async def robot_workflows(binding_id: str, request: Request):
+    context = await web_context(request)
+    try:
+        return await workflow_resources(request).robot_workflows(context, binding_id)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+
+
+def workflow_resources(request):
+    if request.app.state.resources is None:
+        raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+    return request.app.state.resources
+
+
+async def save_workflow(request, binding_id, body, workflow_id=None, expected_version=None):
+    context = await web_context(request)
+    try:
+        return await workflow_resources(request).save_workflow(
+            context, binding_id, workflow_id, body.name, [step.model_dump() for step in body.steps], expected_version)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post("/api/robot-agent/robots/{binding_id}/workflows", status_code=201)
+async def create_workflow(binding_id: str, body: WorkflowInput, request: Request):
+    return await save_workflow(request, binding_id, body)
+
+
+@router.put("/api/robot-agent/robots/{binding_id}/workflows/{workflow_id}")
+async def edit_workflow(binding_id: str, workflow_id: str, body: WorkflowEdit, request: Request):
+    return await save_workflow(request, binding_id, body, workflow_id, body.expected_version)
 
 
 @router.get("/api/robot-agent/robots/{binding_id}")

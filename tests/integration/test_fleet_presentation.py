@@ -52,7 +52,7 @@ async def test_bad_new_report_never_overwrites_or_refreshes_good_data(fleet, pos
         ("{busy,connection_generation}", '"wrong"'),
     ],
 )
-async def test_old_bad_report_only_excludes_that_robot(fleet, postgres_store, path, value):
+async def test_corrupt_database_copy_does_not_change_live_state(fleet, postgres_store, path, value):
     service, _, resources, _, _, frames, connect = fleet
     await connect("A")
     await connect("B")
@@ -62,17 +62,12 @@ async def test_old_bad_report_only_excludes_that_robot(fleet, postgres_store, pa
         value,
     )
     details = await resources.online_robot_details(USER)
-    assert [s.robot_binding_id for s in details] == ["test-binding"]
-    bad = await resources.robot_detail(USER, "binding-b")
-    assert "REPORT_INVALID" in bad.robot.issues and bad.snapshot is None
-    with pytest.raises(DependencyUnavailable, match="REPORT_INVALID"):
-        await resources.snapshot(USER, "binding-b")
-    task = await submit_and_plan(service, USER, INPUT, "bad-B")
-    assert task.plan_robot_binding_id == "test-binding"
-    assert not any(frames.values())
+    assert {snap.robot_binding_id for snap in details} == {"test-binding", "binding-b"}
+    assert (await resources.robot_detail(USER, "binding-b")).robot.issues == ()
+    assert (await resources.snapshot(USER, "binding-b")).readiness["nav_server_ready"] is True
 
 
-async def test_null_is_unknown_and_offline_reports_are_history(fleet):
+async def test_null_is_unknown_and_disconnect_removes_live_report(fleet):
     _, robot, resources, _, sessions, _, connect = fleet
     await connect("A")
     await robot.handle(sessions["A"], {"type": "readiness", "nav_server_ready": None})
@@ -81,7 +76,7 @@ async def test_null_is_unknown_and_offline_reports_are_history(fleet):
     await robot.unregister(sessions["A"])
     detail = await resources.robot_detail(USER, "test-binding")
     assert not detail.robot.connected and detail.snapshot is None
-    assert detail.last_report["waypoint_names"]["value"] == ["test-table"]
+    assert detail.last_report == {}
 
 
 @pytest.mark.parametrize(
@@ -105,11 +100,11 @@ async def test_credential_and_bad_data_reasons_coexist_and_repair_is_narrow(flee
         "UPDATE ra_robot_bindings SET isolation_reason='EVIDENCE_CONFLICT',enabled=false,observations=jsonb_set(observations,'{brain_skills,value}','7') WHERE binding_id='binding-b'"
     )
     before = await resources.robot_detail(USER, "binding-b")
-    assert {"CREDENTIAL_MISSING", "REPORT_INVALID", "DISABLED", "ISOLATED"} <= set(before.robot.issues)
+    assert {"CREDENTIAL_MISSING", "DISABLED", "ISOLATED"} <= set(before.robot.issues)
     resources.missing_credentials = frozenset()
     after = await resources.robot_detail(USER, "binding-b")
     assert "CREDENTIAL_MISSING" not in after.robot.issues
-    assert {"REPORT_INVALID", "DISABLED", "ISOLATED"} <= set(after.robot.issues)
+    assert {"DISABLED", "ISOLATED"} <= set(after.robot.issues)
     assert after.snapshot is None
 
 
