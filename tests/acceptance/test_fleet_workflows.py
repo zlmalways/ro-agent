@@ -600,15 +600,29 @@ async def test_workflow_editor_persists_scoped_steps_without_dispatch(configurat
                 await open_fleet(page, "web")
                 await page.locator('[data-binding-id="test-binding"]').click()
                 await page.locator("#workflow-new").click()
+                fleet_reads = []
+                page.on("request", lambda r: fleet_reads.append(r.url) if r.method == "GET"
+                        and any(path in r.url for path in ("/api/robot-agent/robots", "/fleet/stream")) else None)
                 await page.locator("#workflow-name").fill("测试取可乐")
                 await page.locator("#workflow-target").select_option("冰箱")
                 await page.locator("#workflow-confirm").click()
                 await page.locator("#workflow-action").select_option("vla_skill")
                 await page.locator("#workflow-target").select_option("pick_cola")
                 await page.locator("#workflow-confirm").click()
+                await robot.send(json.dumps({"type": "readiness", "brain_skills": []}))
+                await expect(page.locator("#workflow-save")).to_be_disabled()
+                await expect(page.locator("#workflow-editor-status")).to_contain_text("第 2 步")
+                await expect(page.locator("#workflow-name")).to_have_value("测试取可乐")
+                invalid = await web.post(url, json={
+                    "name": "已失效的方案", "steps": [{"action": "vla_skill", "args": {"skill_id": "pick_cola"}}]})
+                assert invalid.status_code == 422 and "技能已不可用" in invalid.json()["detail"]
+                assert (await web.get(url)).json() == []
+                await robot.send(json.dumps({"type": "readiness", "brain_skills": ["pick_cola"]}))
+                await expect(page.locator("#workflow-save")).to_be_enabled()
                 await page.locator("#workflow-save").click()
                 await expect(page.locator("#workflow-list")).to_contain_text("拿一罐可乐")
 
+                assert fleet_reads == []
                 original, = (await web.get(url)).json()
                 assert original["steps"] == [{"action": "move_to", "args": {"location": "冰箱"}},
                                              {"action": "vla_skill", "args": {"skill_id": "pick_cola"}}]

@@ -36,6 +36,76 @@ async def fleet_page(configuration, store, tmp_path):
                 await browser.close()
 
 
+async def test_reports_push_to_open_editor_and_expire_without_refresh(configuration, postgres_store, tmp_path):
+    configuration["limits"]["freshness_seconds"] = 4
+    async with platform(configuration, postgres_store, tmp_path) as (app, base, _, _):
+        async with robot_link(app, base) as robot, async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="msedge")
+            try:
+                page = await browser.new_page()
+                await page.goto(base.replace("ws:", "http:"))
+                await open_fleet(page, "web")
+                row = page.locator('[data-binding-id="test-binding"]')
+                await page.wait_for_function("() => page === 'robots' && fleetView?.detail?.robot.binding_id === 'test-binding'")
+                await expect(row).to_contain_text("机器人空闲")
+                requests = []
+                page.on("request", lambda r: requests.append(r.url))
+                await page.locator("#workflow-new").click()
+                await page.locator("#workflow-name").fill("保留输入中的方案")
+                report = {"type":"readiness", "busy":False, "map":"模拟地图", "nav_server_ready":True,
+                          "waypoint_names":["研发桌一"]}
+                await robot.send(json.dumps(report))
+                # Subsequent messages are FIFO on this robot connection. Changing
+                # one field later gives a visible acknowledgement of both reports.
+                await robot.send(json.dumps({**report, "nav_server_ready":False}))
+                await expect(page.locator("#robot-fields")).to_contain_text("未就绪")
+                await expect(page.locator("#workflow-name")).to_have_value("保留输入中的方案")
+                await page.evaluate("window.originalFleetRow = document.querySelector('#robot-list button')")
+                session = app.state.robot.sessions["test-customer", "test-binding"]
+                received = session.observations["busy"]["received_at"]
+                await robot.send(json.dumps({**report, "nav_server_ready":False}))
+                async with asyncio.timeout(3):
+                    while session.observations["busy"]["received_at"] == received:
+                        await asyncio.sleep(.01)
+                assert await row.evaluate("node => node === window.originalFleetRow")
+                await expect(row).to_contain_text("忙闲未知", timeout=6500)
+                await expect(row).to_contain_text("在线")
+                await expect(page.locator("#workflow-new")).to_be_disabled()
+                await robot.send(json.dumps(report))
+                await expect(row).to_contain_text("机器人空闲")
+                await expect(page.locator("#workflow-name")).to_have_value("保留输入中的方案")
+                await robot.close()
+                await expect(row).to_contain_text("离线")
+                assert [url for url in requests if "/api/robot-agent/robots" in url] == []
+            finally:
+                await browser.close()
+
+
+
+async def test_waypoint_change_updates_open_draft_and_invalidates_removed_target(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, _, ws, page):
+        await page.locator("#workflow-new").click()
+        name = page.locator("#workflow-name")
+        target = page.locator("#workflow-target")
+        await name.fill("保留我的工作流")
+        await target.select_option("研发桌一")
+        await page.locator("#workflow-confirm").click()
+        await ws.send(json.dumps({"type":"readiness", "waypoint_names":["冰箱","门口"]}))
+        await expect(target.locator("option")).to_have_text(["冰箱","门口"])
+        await expect(name).to_have_value("保留我的工作流")
+        await expect(page.locator("#workflow-steps")).to_contain_text("研发桌一")
+        await expect(page.locator("#workflow-save")).to_be_disabled()
+        await expect(page.locator("#workflow-editor-status")).to_contain_text("第 1 步")
+        await page.locator("#workflow-steps").get_by_role("button", name="修改").click()
+        await target.select_option("门口")
+        await page.locator("#workflow-confirm").click()
+        await expect(page.locator("#workflow-save")).to_be_enabled()
+        await ws.send(json.dumps({"type":"readiness", "map":"第二张地图"}))
+        await expect(target.locator("option")).to_have_count(0)
+        await expect(page.locator("#workflow-save")).to_be_disabled()
+        await expect(name).to_have_value("保留我的工作流")
+
+
 async def test_stream_sends_only_a_when_b_is_selected(configuration, postgres_store, tmp_path):
     add_b(configuration)
     async with platform(configuration, postgres_store, tmp_path) as (app, base, web, _):

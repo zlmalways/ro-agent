@@ -9,7 +9,7 @@ function createFleetWorkflows({request, node}) {
   };
   let detail = null, draft = null, editing = -1, saving = false, writable = false;
 
-  let changing = false;
+  let changing = false, editorChoices = '';
 
   function actionButton(label, callback) {
     const button = node('button', label, 'quiet');
@@ -57,13 +57,12 @@ function createFleetWorkflows({request, node}) {
     }
     if (!next) return;
     const flows = next.workflows;
-    writable = Boolean(current && Array.isArray(flows) && Object.keys(kinds).some(k => supported(next.snapshot, k)));
+    const hasTargets = Object.keys(kinds).some(k => supported(next.snapshot, k));
+    writable = current && hasTargets;
     el('new').disabled = !writable;
-    if (!Array.isArray(flows)) {
-      el('status').textContent = next.workflowError || '正在读取工作流。';
-      return;
-    }
-    el('status').textContent = !current || !Object.keys(kinds).some(k => supported(next.snapshot, k))
+    el('save').disabled = !writable;
+    if (draft && editor.open) syncEditorChoices();
+    el('status').textContent = !writable
       ? '需取得当前机器人的有效地点或技能才能编辑。' : flows.length ? '' : '尚未保存工作流。';
     for (const flow of flows) {
       const row = node('div','','workflow-row'), info = node('div','');
@@ -99,27 +98,59 @@ function createFleetWorkflows({request, node}) {
       changing = false;
     }
   }
+  function invalidStep(step) {
+    const kind = kinds[step.action];
+    return !kind || !supported(detail?.snapshot, step.action)
+      || !Object.hasOwn(detail.snapshot[kind.targets], step.args[kind.arg]);
+  }
+  function updateDraftValidity() {
+    const index = draft.steps.findIndex(invalidStep);
+    el('save').disabled = !writable || index >= 0;
+    if (index >= 0) el('editor-status').textContent = '第 ' + (index + 1) + ' 步的地点或技能已不可用，请修改或移除。';
+  }
+  function syncEditorChoices(initial = false) {
+    const snapshot = detail?.snapshot;
+    const actions = Object.keys(kinds).filter(action => supported(snapshot, action));
+    const choices = JSON.stringify(actions.map(action => {
+      const kind = kinds[action];
+      return [action, Object.keys(snapshot[kind.targets]).map(id => [id, snapshot[kind.labels]?.[id] || id])];
+    }));
+    if (initial || editorChoices !== choices) {
+      const action = el('action').value;
+      const target = el('target').value;
+      el('action').replaceChildren(...actions.map(key => new Option(kinds[key].label, key)));
+      if (!initial) el('action').value = action;
+      targets(initial ? undefined : target);
+      el('editor-status').textContent = !initial && target && !el('target').value
+        ? '原先选择的地点或技能已不可用，请重新选择。' : '';
+      editorChoices = choices;
+      drawSteps();
+    }
+    el('confirm').disabled = !writable || !el('target').value;
+    updateDraftValidity();
+  }
   function targets(selected) {
     const kind = kinds[el('action').value];
-    const choices = kind ? Object.keys(detail.snapshot?.[kind.targets] || {}) : [];
+    const choices = kind ? Object.keys(detail?.snapshot?.[kind.targets] || {}) : [];
     el('target-label').textContent = el('action').value === 'move_to' ? '目标地点' : '机器人技能';
     el('target').replaceChildren(...choices.map(key => new Option(detail.snapshot[kind.labels]?.[key] || key, key)));
     if (selected !== undefined) el('target').value = selected;
-    el('confirm').disabled = !choices.length;
+    el('confirm').disabled = !writable || !el('target').value;
   }
   function drawSteps() {
     el('steps').replaceChildren(...draft.steps.map((step, i) => {
       const item = node('li', describe(step));
       item.append(actionButton('修改', () => {
         editing = i;
-        if ([...el('action').options].some(o => o.value === step.action)) el('action').value = step.action;
+        el('action').value = step.action;
         targets(step.args[kinds[step.action].arg]); drawSteps();
       }), actionButton('移除', () => {
-        draft.steps.splice(i,1); editing = -1; drawSteps();
+        draft.steps.splice(i,1); editing = -1; el('editor-status').textContent = ''; drawSteps();
       }));
       return item;
     }));
     el('confirm').textContent = editing < 0 ? '确认这一步' : '确认修改第 ' + (editing + 1) + ' 步';
+    updateDraftValidity();
   }
   function open(flow) {
     if (!writable || !detail) return;
@@ -128,15 +159,13 @@ function createFleetWorkflows({request, node}) {
     el('editor-title').textContent = flow ? '编辑工作流' : '新建工作流';
     el('robot').textContent = detail.robot.wire_robot_id + ' · ' + detail.robot.binding_id;
     el('name').value = draft.name;
-    el('action').replaceChildren(...Object.keys(kinds).filter(a => supported(detail.snapshot,a))
-      .map(a => new Option(kinds[a].label,a)));
-    targets(); drawSteps();
-    el('editor-status').textContent = '';
+    syncEditorChoices(true);
     editor.showModal();
     el('name').focus();
   }
   el('new').onclick = () => open(null);
   el('action').onchange = () => targets();
+  el('target').onchange = () => { el('confirm').disabled = !writable || !el('target').value; };
   el('confirm').onclick = () => {
     const action = el('action').value, target = el('target').value;
     if (!action || !target) {el('editor-status').textContent = '请重新选择动作和目标。'; return;}
@@ -150,7 +179,7 @@ function createFleetWorkflows({request, node}) {
   });
   el('form').onsubmit = async event => {
     event.preventDefault();
-    if (!draft || saving) return;
+    if (!draft || !writable || saving || draft.steps.some(invalidStep)) return;
     const name = el('name').value.trim(), active = draft;
     if (!name || !draft.steps.length || editing >= 0) {
       el('editor-status').textContent = !name ? '请输入工作流名称。' : editing >= 0 ? '请先确认修改的步骤。' : '请至少确认一步动作。';
