@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeepLeap · 机器人控制台</title>
-  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=fleet-workflows-1">
+  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=task-refresh-3">
 </head>
 <body>
   <aside class="rail">
@@ -18,7 +18,12 @@
   </aside>
   <main>
     <header><div><small>ROBOT WORKSPACE</small><h1 id="page-title">首页</h1></div>
-      <button id="compose">新任务 <kbd>⌘ / Ctrl K</kbd></button></header>
+      <button id="compose">新任务 <kbd>⌘ / Ctrl K</kbd></button>
+      <form id="lookup-form" role="search" aria-label="按任务编号查询" hidden>
+        <input id="lookup" type="search" aria-label="任务编号" aria-describedby="lookup-note" placeholder="输入任务编号" required>
+        <button class="quiet">查询任务</button><small id="lookup-note" role="status"></small>
+      </form>
+    </header>
     <p id="notice" role="status"></p>
     <section id="home" hidden>
       <div class="home-board">
@@ -42,9 +47,11 @@
       <div class="card"><div class="heading"><h2>最近任务</h2><a href="#tasks">查看任务 →</a></div>
         <div id="recent" class="rows"></div></div></details>
     </section>
-    <section id="tasks" hidden><div class="card"><div class="heading"><h2>我的任务</h2><button id="refresh-tasks" class="quiet">刷新</button></div>
-      <div id="history" class="rows"></div><button id="more" class="quiet" hidden>加载更早任务</button></div>
-      <form id="lookup-form" class="card inline"><label>任务编号<input id="lookup" required></label><button>查询任务</button></form></section>
+    <section id="tasks" hidden><div class="card"><div class="heading"><h2>我的任务</h2><div class="history-tools"><small id="history-count"></small><small id="history-refresh-error" role="status" hidden></small><button id="refresh-tasks" type="button" class="quiet" aria-live="polite" aria-atomic="true">刷新</button></div></div>
+      <div class="history-new-wrap"><button id="history-new" class="quiet" hidden></button></div>
+      <div class="history-labels" aria-hidden="true"><span>任务名称</span><span>状态</span><span>机器人</span><span>创建时间</span><span>操作</span></div>
+      <div id="history" role="list" aria-label="我的任务"></div>
+      <div id="history-boundary" aria-hidden="true"></div><div class="history-footer"><small id="history-status" role="status"></small><button id="history-retry" class="quiet" hidden>重试</button></div></div></section>
     <section id="robots" hidden><div class="card"><div class="heading"><h2>机器人资料</h2><button id="refresh-robot" class="quiet">刷新资料</button></div>
       <p class="hint">选择机器人查看资料，不会改变任务的执行机器人。</p><div id="robot-list" class="robot-list" aria-label="已登记机器人"></div>
       <section id="workflows" class="fleet-workflows" aria-labelledby="workflow-title" hidden>
@@ -118,6 +125,7 @@
     </section>
   </main>
   <p id="task-alert" class="task-notification" role="status" aria-live="polite"></p>
+  <script src="/client/task-history.js?v=task-refresh-3" defer></script>
   <script src="/client/workflows.js?v=fleet-reservation-1" defer></script>
-  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=20261111-execution-pause" defer></script><script src="/client/app.js?v=fleet-reservation-1" defer></script>
+  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=task-list-1" defer></script><script src="/client/app.js?v=task-history-2" defer></script>
 </body></html>

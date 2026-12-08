@@ -1,7 +1,7 @@
 'use strict';
 
 // Render only this user's persisted work. The existing task dialog owns answers and decisions.
-function createHomeBoard({request, openTask, approve, node, taskError, errorCard, taskState, actionStatus, cancellationMessage,
+function createHomeBoard({request, openTask, approve, node, taskError, errorCard, notifyNewTaskErrors, taskState, actionStatus, cancellationMessage,
                           stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage}) {
   const boxes = {
     questions: document.getElementById('home-questions'),
@@ -169,6 +169,7 @@ function createHomeBoard({request, openTask, approve, node, taskError, errorCard
       const data = await request();
       if (ticket !== requestId) return;
       const changed = !loaded || JSON.stringify(items) !== JSON.stringify(data);
+      if (loaded && changed) notifyNewTaskErrors(items, data);
       loaded = true; items = data;
       if (changed) render();
       sync.textContent = '';

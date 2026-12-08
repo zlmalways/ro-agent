@@ -17,6 +17,7 @@ from robot_agent.domain.models import (
 )
 from robot_agent.domain.errors import make_error
 from robot_agent.domain.robot_report import record_observations
+from robot_agent.application.fleet_updates import CustomerUpdates
 
 
 # Live report payloads are read from the active command connection.
@@ -61,6 +62,11 @@ class PostgresStore:
         self._system_lock = asyncio.Lock()
         self.deployment_id = deployment_id
         self.write_available = True
+        self.task_updates = CustomerUpdates()
+
+    def _publish_changes(self, tx):
+        for customer, turn_id in tx.task_changes:
+            self.task_updates.notify(customer, turn_id)
 
     @asynccontextmanager
     async def unit_of_work(self, context):
@@ -68,7 +74,9 @@ class PostgresStore:
             raise ValueError("customer transactions require TrustedContext")
         try:
             async with self.pool.acquire() as connection, connection.transaction():
-                yield TaskTransaction(connection, context, self.deployment_id)
+                tx = TaskTransaction(connection, context, self.deployment_id)
+                yield tx
+            self._publish_changes(tx)
         except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError) as exc:
             self._storage_failed(exc)
             raise
@@ -101,6 +109,7 @@ class PostgresStore:
                         yield tx
                     rollback.pop_all()
                     committed.close()
+                    self._publish_changes(tx)
         except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError) as exc:
             self._storage_failed(exc)
             raise
@@ -204,6 +213,7 @@ class TaskTransaction:
         self.deployment_id = deployment_id
         self.loaded_versions = {}
         self.read_only = read_only
+        self.task_changes = set()
 
     async def task_allocation_binding(self, task):
         self._check_customer(task.customer_id)
@@ -424,7 +434,7 @@ class TaskTransaction:
         """, task.customer_id, conversation_id)
         return next_task
 
-    async def owner_history(self, limit, before):
+    async def owner_history(self, limit, before, changed_turns=None):
         # Count and page the same visible rows at one PostgreSQL read snapshot.
         result = await self.connection.fetchrow("""
             WITH latest AS NOT MATERIALIZED (
@@ -441,14 +451,15 @@ class TaskTransaction:
                     AND p.task_id=t.task_id AND p.plan_id=t.active_plan_id
                 LEFT JOIN ra_execution_guard g ON g.customer_id=t.customer_id AND g.task_id=t.task_id AND g.deployment_id=$6
             ), page AS (
-                SELECT * FROM owned WHERE $4::bigint IS NULL OR queue_seq < $4
+                SELECT * FROM owned WHERE ($4::bigint IS NULL OR queue_seq < $4)
+                    AND ($7::text[] IS NULL OR turn_id = ANY($7))
                 ORDER BY queue_seq DESC LIMIT $5
             ), counts AS (
                 SELECT state, count(*) AS n FROM owned GROUP BY state
             )
             SELECT (SELECT COALESCE(json_agg(page ORDER BY queue_seq DESC), '[]') FROM page) AS tasks,
                    (SELECT COALESCE(json_object_agg(state, n), '{}') FROM counts) AS state_counts""",
-            self.context.customer_id, self.context.actor_kind, self.context.actor_id, before, limit, self.deployment_id)
+            self.context.customer_id, self.context.actor_kind, self.context.actor_id, before, limit, self.deployment_id, changed_turns)
         return json.loads(result["tasks"]), json.loads(result["state_counts"])
 
     async def home_task_rows(self):
@@ -539,6 +550,7 @@ class TaskTransaction:
                                       _json(task.pause_result) if task.pause_result is not None else None,
                                       list(task.skipped_steps))
         self.loaded_versions[task.task_id] = task.version
+        self.task_changes.add((task.customer_id, task.task_id))
 
     async def load_task(self, task_id, *, for_update=False, actor_scope=True, live_task=None):
         if self.read_only and for_update:
@@ -667,6 +679,7 @@ class TaskTransaction:
                 if command.outcome in {"SUCCEEDED", "FAILED", "RESULT_UNKNOWN"} or command.dispatch_state == "NOT_SENT":
                     await self._save_command(command)
         self.loaded_versions[task.task_id] = task.version
+        self.task_changes.add((task.customer_id, task.task_id))
 
     async def _save_command(self, command):
         original = await self.connection.fetchrow("SELECT * FROM ra_commands WHERE customer_id=$1 AND command_id=$2",
@@ -827,6 +840,7 @@ class SystemTaskTransaction(TaskTransaction):
             _json(asdict(snapshot)), deployment_id, allocation_id)
         if status != "INSERT 0 1":
             raise ConflictError("task or robot is already allocated")
+        self.task_changes.add((task.customer_id, task.task_id))
         return RobotAllocation(task.customer_id, task.task_id, snapshot.robot_binding_id, snapshot, allocation_id)
 
     async def get_binding(self, customer_id, binding_id):
@@ -986,7 +1000,9 @@ class SystemTaskTransaction(TaskTransaction):
     async def release_allocation(self, allocation):
         if not allocation.allocation_id:
             raise ValueError("release requires the exact allocation identity")
-        await self.connection.execute("""DELETE FROM ra_execution_guard WHERE deployment_id=$1
+        status = await self.connection.execute("""DELETE FROM ra_execution_guard WHERE deployment_id=$1
             AND customer_id=$2 AND task_id=$3 AND binding_id=$4 AND allocation_id=$5""",
             self.deployment_id, allocation.customer_id, allocation.task_id,
             allocation.robot_binding_id, allocation.allocation_id)
+        if status == "DELETE 1":
+            self.task_changes.add((allocation.customer_id, allocation.task_id))

@@ -56,6 +56,7 @@ let fleetSelection = null, fleetLoading = false, fleetExpiry = null;
 let fleetView = null; // Last complete list/detail read; pending reads never partly replace it.
 let fleetApprovalLoaded = false, fleetApprovalSaving = false, fleetApprovalFeedback = '';
 let returnPage = 'home';
+let lookupRequest = 0;
 const stopRequests = new Map();
 const endedStates = new Set(['REPLIED', 'SUCCEEDED', 'COMPLETED_WITH_SKIPS', 'FAILED', 'CANCELLED']);
 const executionPending = new Set();
@@ -187,12 +188,23 @@ function node(tag, text, className) {
   return el;
 }
 const workflows = createFleetWorkflows({request:api, refresh:() => loadRobot(), node});
+const taskHistory = createTaskHistory({
+  api, base, token: () => credential, taskRow: historyRow, notifyErrors: notifyNewTaskErrors,
+  controlKey: row => [canStop(row), canExecutionAction(row, 'resume'), stopRequests.get(stopKey(row))?.error].join('|'),
+  unauthorized: resetIdentity,
+  onSummary(latest, counts) {
+    rows = latest.map(row => ({...row})); stateCounts = counts;
+    nextBefore = counts && totalTasks(counts) > latest.length ? latest.at(-1)?.queue_seq : null;
+    renderHistory(false);
+  }
+});
 const board = createHomeBoard({
   request: () => api('/home-tasks'),
   openTask,
   node,
   taskError,
   errorCard,
+  notifyNewTaskErrors,
   taskState,
   actionStatus,
   cancellationMessage,
@@ -315,6 +327,12 @@ function taskRow(row) {
   if (description) open.append(node('small', description, 'task-description'));
   el.append(open);
   if (taskError(row)) { el.classList.add('task-row-error'); el.append(errorCard(row)); }
+  el.append(taskActions(row));
+  return el;
+}
+
+function taskActions(row) {
+  const actions = document.createDocumentFragment();
   if (canStop(row)) {
     const busy = row.pending ? submission?.stopRequested : stopRequests.get(stopKey(row))?.busy;
     const stop = node('button', row.interaction?.can_stop_execution ? '■ 停止当前动作' :
@@ -322,16 +340,52 @@ function taskRow(row) {
     stop.setAttribute('aria-label', '停止任务：' + row.goal_text);
     stop.disabled = Boolean(busy);
     stop.onclick = () => row.pending ? stopSubmission() : stopTask(row);
-    el.append(stop);
+    actions.append(stop);
   }
   if (row.state === 'PAUSED' || row.state === 'PAUSE_REQUESTED') {
     const resume = node('button', row.interaction?.resume_next_step_id ? '▶ 继续后续动作' :
       row.state === 'PAUSE_REQUESTED' ? '等待当前动作结束' : '确认结束本轮', 'task-stop');
     resume.disabled = !canExecutionAction(row, 'resume');
     resume.onclick = () => executionControl(row, 'resume');
-    el.append(resume);
+    actions.append(resume);
   }
-  return el;
+  return actions;
+}
+
+function historyRow(row) {
+  const item = node('div', '', 'history-row');
+  item.dataset.taskId = row.task_id || '';
+  item.setAttribute('role', 'listitem');
+  const open = node('button', '', 'task-open');
+  open.onclick = () => row.pending ? openSubmission() : openTask(row.task_id);
+  const title = row.goal_text || '任务 ' + row.task_id;
+  const subject = node('span', '', 'history-subject');
+  const name = node('strong', title);
+  name.title = title;
+  subject.append(name);
+  const error = taskError(row);
+  const note = stopRequests.get(stopKey(row))?.error || error?.message ||
+    (row.cancel_result ? cancellationMessage(row) : '');
+  if (note) {
+    const reason = node('small', note);
+    reason.title = note;
+    subject.append(reason);
+  }
+  const state = node('span', taskState(row), 'history-state');
+  state.dataset.state = error ? (error.execution_status === 'UNKNOWN' ? 'UNKNOWN' : 'ERROR') : row.state;
+  const robot = node('span', '', 'history-robot');
+  robot.title = taskRobots(row);
+  const binding = node('span', row.allocation_robot_binding_id || row.plan_robot_binding_id || '未分配');
+  binding.setAttribute('aria-hidden', 'true');
+  robot.append(binding, node('span', robot.title, 'sr-only'));
+  const time = node('time', row.created_at ? new Date(row.created_at).toLocaleString() : '—', 'history-time');
+  if (row.created_at) time.dateTime = row.created_at;
+  open.append(subject, state, robot, time);
+  const actions = node('div', '', 'history-actions');
+  actions.append(taskActions(row));
+  item.onclick = event => { if (!event.target.closest('button')) open.click(); };
+  item.append(open, actions);
+  return item;
 }
 
 function canSendMessage(task) {
@@ -451,18 +505,14 @@ function totalTasks(counts) {
   return Object.values(counts).reduce((total, value) => total + value, 0);
 }
 
-function renderHistory() {
+function renderHistory(refreshControls = true) {
   const shown = rows;
-  for (const [id, data] of [
-      ['history', shown],
-      ['recent', shown.slice(0, 5)]
-    ]) {
-    $(id).replaceChildren(...data.map(taskRow));
-    if (!data.length) {
-      let message = '请先到设置中连接工作台。';
-      if (credential) message = stateCounts === null ? '尚未取得任务列表。' : '当前没有已加载的任务。';
-      $(id).append(node('p', message, 'empty'));
-    }
+  if (refreshControls) taskHistory.refreshControls();
+  $('recent').replaceChildren(...shown.slice(0, 5).map(taskRow));
+  if (!shown.length) {
+    const message = !credential ? '请先到设置中连接工作台。' :
+      stateCounts === null ? '尚未取得任务列表。' : '当前没有已加载的任务。';
+    $('recent').append(node('p', message, 'empty'));
   }
   const threads = currentTask?.state === 'IDLE' ? [{...currentTask, goal_text: '新会话'}, ...shown] : shown;
   $('thread-history').replaceChildren(...threads.slice(0, 6).map(row => {
@@ -472,7 +522,6 @@ function renderHistory() {
     button.onclick = () => row.pending ? openSubmission() : openTask(row.task_id);
     return button;
   }));
-  $('more').hidden = nextBefore == null;
   const unknown = credential ? '待同步' : '—';
   $('recent-count').textContent = stateCounts ? totalTasks(stateCounts) : unknown;
   $('waiting-count').textContent = stateCounts ? ['NEEDS_CLARIFICATION', 'WAITING_APPROVAL', 'BLOCKED', 'PAUSED', 'PAUSE_REQUESTED']
@@ -508,13 +557,14 @@ function rememberTask(view, submittedHere) {
   renderHistory();
 }
 
-async function loadHistory(more = false) {
-  if (!credential) return;
+async function loadHistory() {
+  if (!credential || page === 'tasks') return;
   const request = ++historyRequest;
   try {
-    const data = await api('/tasks' + (more && nextBefore != null ? '?before=' + nextBefore : ''));
+    const data = await api('/tasks?limit=20');
     if (request !== historyRequest) return;
-    rows = more ? rows.concat(data.tasks) : data.tasks;
+    notifyNewTaskErrors(rows, data.tasks);
+    rows = data.tasks;
     nextBefore = data.next_before;
     stateCounts = data.state_counts;
     $('notice').textContent = '';
@@ -525,6 +575,7 @@ async function loadHistory(more = false) {
 }
 
 function resetIdentity() {
+  taskHistory.reset();
   identityEpoch++;
   historyRequest++;
   fleetRequest++;
@@ -556,7 +607,7 @@ function resetIdentity() {
   renderHistory();
   $('robot-fields').replaceChildren();
   $('robot-status').textContent = '请先设置访问凭据。';
-  $('lookup').value = $('notice').textContent = '';
+  $('lookup').value = $('lookup-note').textContent = $('notice').textContent = '';
   $('task-goal').textContent = $('task-id').textContent = $('question').textContent = '';
   $('results').replaceChildren();
   conversation(page === 'chat', false);
@@ -745,6 +796,7 @@ async function loadRobot(bindingId) {
 function navigate() {
   const target = location.hash.slice(1);
   page = target === 'chat' && conversationEntered ? 'chat' : Object.hasOwn(pages, target) ? target : 'home';
+  if (page !== 'tasks') taskHistory.leave();
   if (page !== 'chat' && page !== 'settings') returnPage = page;
   if (page !== target) history.replaceState(null, '', '#' + page);
   // The original home board and fleet remain explicit navigation destinations.
@@ -754,6 +806,11 @@ function navigate() {
     else a.removeAttribute('aria-current');
   });
   if (page !== 'robots') workflows.render(null, false);
+  $('lookup-form').hidden = page !== 'tasks';
+  if (page !== 'tasks') {
+    lookupRequest++;
+    $('lookup-note').textContent = '';
+  }
   $('page-title').textContent = pages[page] || '任务对话';
   renderRobotApproval();
   $('notice').textContent = '';
@@ -761,7 +818,10 @@ function navigate() {
   updateControls();
   if (page === 'home' && credential) board.load();
   if (page === 'robots' || page === 'home') loadRobot();
-  if (['home', 'tasks', 'chat'].includes(page)) loadHistory();
+  if (page === 'tasks') {
+    historyRequest++;
+    taskHistory.enter();
+  } else if (page === 'home' || page === 'chat') loadHistory();
 }
 
 const legacyReasons = {
@@ -831,6 +891,22 @@ function errorCard(view) {
   for (const [label, value] of fields) records.append(node('dt', label), node('dd', value || '未提供'));
   details.append(records);
   card.append(facts, details, node('p', '后续执行已结束 · 错误记录已保留', 'error-footnote'));
+  return card;
+}
+
+function notifyNewTaskErrors(previous, updated) {
+  if (!previous.length) return;
+  const byId = new Map(previous.map(task => [task.task_id, task]));
+  for (const view of updated) notifyTaskError(byId.get(view.task_id), view);
+}
+
+function notifyTaskError(previous, view) {
+  if (!previous || previous.task_id !== view.task_id) return;
+  const error = taskError(view);
+  if (!error) return;
+  const old = taskError(previous);
+  if (previous.turn_id === view.turn_id && old && old.error_id === error.error_id && old.code === error.code) return;
+  const identity = view.task_id + ':' + (error.error_id || view.turn_id + ':' + (error.code || 'legacy'));
   if (!announcedErrors.has(identity)) {
     announcedErrors.add(identity);
     saveSessionList('deepleap.error-notices', announcedErrors);
@@ -838,7 +914,6 @@ function errorCard(view) {
     clearTimeout(errorNoticeTimer);
     errorNoticeTimer = setTimeout(() => { $('task-alert').textContent = ''; }, 6000);
   }
-  return card;
 }
 function taskState(view) {
   const error = taskError(view);
@@ -931,6 +1006,7 @@ function renderConversation(view) {
     updateControls();
     return;
   }
+  notifyTaskError(currentTask, view);
   currentTask = view;
   renderMessages(view);
   $('chat-empty').hidden = view.state !== 'IDLE';
@@ -978,13 +1054,13 @@ function renderConversation(view) {
     $('results').append(item);
   }
 }
-async function openTask(id, focusAnswer = false) {
+async function openTask(id, focusAnswer = false, loadedView = null) {
   blankTask();
   conversationEntered = true;
   const ticket = selection;
   conversation(true);
   try {
-    const view = await api('/tasks/' + encodeURIComponent(id));
+    const view = loadedView || await api('/tasks/' + encodeURIComponent(id));
     if (ticket === selection) {
       renderConversation(view);
       if (canSendMessage(view)) $('goal').focus();
@@ -1312,12 +1388,23 @@ $('goal').oninput = updateControls;
 $('refresh-task').onclick = refreshCurrentTask;
 $('compose').onclick = newTask;
 $('collapse').onclick = () => conversation(false);
-$('refresh-tasks').onclick = () => loadHistory();
-$('more').onclick = () => loadHistory(true);
 $('refresh-robot').onclick = loadRobot;
-$('lookup-form').onsubmit = event => {
+$('lookup').oninput = () => {
+  lookupRequest++;
+  $('lookup-note').textContent = '';
+};
+$('lookup-form').onsubmit = async event => {
   event.preventDefault();
-  openTask($('lookup').value.trim());
+  const id = $('lookup').value.trim();
+  if (!id) { $('lookup-note').textContent = '请输入任务编号。'; return; }
+  const request = ++lookupRequest, epoch = identityEpoch;
+  $('lookup-note').textContent = '';
+  try {
+    const view = await api('/tasks/' + encodeURIComponent(id));
+    if (request === lookupRequest && epoch === identityEpoch) await openTask(id, false, view);
+  } catch (error) {
+    if (request === lookupRequest && epoch === identityEpoch) $('lookup-note').textContent = error.message;
+  }
 };
 $('submit-form').onsubmit = event => {
   event.preventDefault();
@@ -1400,10 +1487,11 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     if (conversationEntered) conversation($('conversation').hidden);
     else newTask();
-  } else if (event.key === 'Escape') conversation(false);
+  } else if (event.key === 'Escape' && page === 'chat') conversation(false);
 });
 window.addEventListener('hashchange', navigate);
-window.addEventListener('pagehide', stopRecording);
+window.addEventListener('pagehide', () => { taskHistory.leave(); stopRecording(); });
+window.addEventListener('pageshow', event => { if (event.persisted && page === 'tasks') taskHistory.enter(); });
 setInterval(async () => {
   if (!credential || !currentTask || polling || writing || submission?.ticket === selection || $('conversation').hidden) return;
   const ticket = selection,
@@ -1430,7 +1518,6 @@ setInterval(() => {
   pollPlatformHealth();
   if (credential && !document.hidden) {
     if (page === 'home') board.load(true);
-    if (page === 'tasks') loadHistory();
     if (submission?.unconfirmed) lookupSubmission();
     if ((page === 'home' || page === 'robots') && !fleetLoading) loadRobot();
   }

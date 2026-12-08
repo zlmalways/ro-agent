@@ -121,7 +121,7 @@ async def test_home_totals_include_tasks_beyond_first_page(dashboard, tmp_path):
                CASE WHEN i=1 THEN 'WAITING_APPROVAL' ELSE 'SUCCEEDED' END,1
         FROM generate_series(1,31) AS i ORDER BY i""")
     await page.get_by_role("link", name="任务", exact=True).click()
-    await expect(page.locator("#history .task-open")).to_have_count(30)
+    await expect(page.locator("#history .task-open")).to_have_count(20)
     await page.get_by_role("link", name="首页").click()
     await expect(page.locator("#home-approvals")).to_contain_text("task 1")
     await expect(page.locator("#recent-count")).to_have_text("31")

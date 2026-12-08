@@ -1,6 +1,10 @@
+import asyncio
+import json
 from dataclasses import asdict
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from robot_agent.domain.models import ConflictError, DependencyUnavailable, NotFoundError, PlanError
@@ -75,6 +79,42 @@ async def task_history(request: Request, limit: int = Query(30, ge=1, le=100),
     from .resources import web_context
     context = await web_context(request)
     return await request.app.state.service.history(context, limit=limit, before=before)
+
+
+@router.get("/api/robot-agent/tasks/stream")
+async def stream_task_history(request: Request):
+    from .resources import web_context
+    context = await web_context(request)
+    service = request.app.state.service
+
+    async def frames():
+        # Subscribe before allowing the browser to read its first or recovery page.
+        with service.store.task_updates.subscribe(context.customer_id) as subscription:
+            yield '{"type":"ready"}\n'
+            while True:
+                try:
+                    await asyncio.wait_for(subscription.ready.wait(), 15)
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    if await web_context(request) != context:
+                        return
+                except HTTPException:
+                    return
+                changed = subscription.take_changes()
+                if changed:
+                    # History applies the same owner/robot visibility filter as a normal page.
+                    data = await service.history(context, limit=len(changed), before=None,
+                                                 changed_turns=list(changed))
+                    if data["tasks"]:
+                        yield json.dumps(jsonable_encoder({"type": "updates", "tasks": data["tasks"],
+                                                           "state_counts": data["state_counts"]}),
+                                         ensure_ascii=False, separators=(",", ":")) + "\n"
+                        continue
+                yield "\n"
+
+    return StreamingResponse(frames(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.get("/api/robot-agent/home-tasks")

@@ -1617,11 +1617,12 @@ class TaskService:
             result.append(item)
         return result
 
-    async def history(self, context, *, limit, before):
+    async def history(self, context, *, limit, before, changed_turns=None):
         async with self.store.read_snapshot(context) as tx:
-            rows, state_counts = await tx.owner_history(limit + 1, before)
+            rows, state_counts = await tx.owner_history(limit + 1, before, changed_turns)
             # Keep the same visibility when adding persisted error details.
-            for row in rows:
+            page = rows[:limit]
+            for row in page:
                 task = await tx.load_task(row["turn_id"], actor_scope=False)
                 row.update(error=public_error(task), advancement_stopped=task.advancement_stopped,
                            cancel_result=task.cancel_result, result_summary=task_view(task).result_summary,
@@ -1629,7 +1630,6 @@ class TaskService:
                            pause_result=task.pause_result, skipped_steps=task.skipped_steps,
                            result_disputed=task.result_disputed, turn_seq=task.turn_seq,
                            interaction=await self.interaction(context, task))
-        page = rows[:limit]
         return {"tasks": page, "next_before": page[-1]["queue_seq"] if len(rows) > limit else None,
                 "state_counts": state_counts}
 
