@@ -821,13 +821,6 @@ class SystemTaskTransaction(TaskTransaction):
             self.deployment_id, task.customer_id, task.task_id)
         return self._allocation(row)
 
-    async def prior_waiters(self, task):
-        rows = await self.connection.fetch("""SELECT task_id FROM ra_tasks WHERE customer_id=$1
-            AND state IN ('RECEIVED','QUEUED','READY') AND queue_seq <
-            (SELECT queue_seq FROM ra_tasks WHERE customer_id=$1 AND task_id=$2) ORDER BY queue_seq""",
-            task.customer_id, task.task_id)
-        return [await self.load_task(row["task_id"]) for row in rows]
-
     async def claim_slot(self, deployment_id, task, snapshot):
         if deployment_id != self.deployment_id or snapshot.customer_id != task.customer_id:
             raise ConflictError("allocation scope differs from task/store")
@@ -859,19 +852,6 @@ class SystemTaskTransaction(TaskTransaction):
             LEFT JOIN ra_plans p ON (p.customer_id,p.plan_id)=(t.customer_id,t.active_plan_id)
             WHERE g.customer_id=$1 AND g.binding_id=$2""", context.customer_id, binding_id,
             context.actor_id, context.actor_kind)
-
-    async def workflow_waiters(self, customer_id, binding_id):
-        # Plans are pinned to their unit's robot. A queued task without a plan
-        # competes only if ordinary scheduling would select this particular robot.
-        return await self.connection.fetchrow("""
-            SELECT EXISTS (SELECT 1 FROM ra_tasks t JOIN ra_units u
-                    ON (u.customer_id,u.task_id,u.plan_id)=(t.customer_id,t.task_id,t.active_plan_id)
-                    WHERE t.customer_id=$1 AND u.binding_id=$2 AND t.state IN ('QUEUED','READY','RUNNING')
-                      AND NOT (t.cancel_requested OR t.result_disputed OR t.advancement_stopped)) AS bound,
-                   EXISTS (SELECT 1 FROM ra_tasks t WHERE t.customer_id=$1 AND t.state='QUEUED'
-                      AND t.active_plan_id IS NULL
-                      AND NOT (t.cancel_requested OR t.result_disputed OR t.advancement_stopped)) AS unbound
-            """, customer_id, binding_id)
 
     async def get_robot_workflow(self, customer_id, binding_id, workflow_id):
         row = await self.connection.fetchrow(

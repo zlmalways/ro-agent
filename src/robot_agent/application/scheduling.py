@@ -29,7 +29,7 @@ class AllocationResult:
 
 
 def available_choice(task, candidates, allocations):
-    """One policy for both candidate selection and competition with older requests."""
+    """Filter by this task’s target, current ownership and reported readiness."""
     own = next((item for item in allocations.values() if item.task_id == task.task_id
                 and item.customer_id == task.customer_id), None)
     target = task.snapshot.robot_binding_id if task.plan else own.robot_binding_id if own else None
@@ -58,18 +58,11 @@ def available_choice(task, candidates, allocations):
 
 
 async def schedule(task: Task, candidates: Sequence[ContextSnapshot], tx) -> AllocationResult:
-    """Choose a robot. Only executable plans compete for dispatch order."""
+    """Choose a candidate without reserving it."""
     if any(snapshot.customer_id != task.customer_id for snapshot in candidates):
         return AllocationResult("blocked", reason_code="CANDIDATE_CUSTOMER_MISMATCH")
     allocations = await tx.allocations(task.customer_id)
     snapshot, reason, waiting = available_choice(task, candidates, allocations)
     if snapshot is None:
         return AllocationResult("waiting" if waiting else "blocked", reason_code=reason)
-    if task.plan and snapshot.robot_binding_id not in allocations:
-        for prior in await tx.prior_waiters(task):
-            if not prior.plan or prior.cancel_requested or prior.result_disputed or prior.advancement_stopped:
-                continue
-            choice, _, _ = available_choice(prior, candidates, allocations)
-            if choice and choice.robot_binding_id == snapshot.robot_binding_id:
-                return AllocationResult("waiting", reason_code="QUEUE_ORDER")
     return AllocationResult("assigned", snapshot)

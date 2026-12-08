@@ -58,6 +58,13 @@ class RobotSession:
         self.allocation = allocation
         return True
 
+    def owns_command(self, command):
+        return (self.allocation is not None
+                and self.allocation.task_id == command.task_id
+                and self.allocation.customer_id == command.customer_id
+                and self.allocation.robot_binding_id == command.robot_binding_id
+                and self.generation == command.dispatch_generation)
+
     def release(self, allocation):
         if self.allocation and self.allocation.allocation_id == allocation.allocation_id:
             self.allocation = None
@@ -194,6 +201,8 @@ class Dlv0Robot:
             permission = await self.service.may_write(command)
             if not permission:
                 return permission if isinstance(permission, SendObservation) else SendObservation(False, False, "SEND_NOT_ATTEMPTED")
+            if not session.owns_command(command):
+                return SendObservation(False, False, "ALLOCATION_LOST", "runtime")
             frame = command_frame(command)
             try:
                 await session.send(frame)
@@ -253,6 +262,11 @@ class Dlv0Robot:
             session = self.sessions.get((command.customer_id, command.robot_binding_id))
             if session is None or session.generation != command.dispatch_generation:
                 return SendObservation(False, False, "ROBOT_DISCONNECTED")
+            if not session.owns_command(command):
+                return SendObservation(False, False, "ALLOCATION_LOST", "runtime")
+            current = session.execution.commands[-1] if session.execution and session.execution.commands else None
+            if current is None or current.command_id != command.command_id or current.outcome in {"SUCCEEDED", "FAILED"}:
+                return SendObservation(False, False, "CURRENT_ACTION_CHANGED", "runtime")
             try:
                 await session.send(cancel_frame(command.command_id))
             except (OSError, RuntimeError):

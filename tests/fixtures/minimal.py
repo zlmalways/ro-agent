@@ -108,15 +108,6 @@ class MemoryTestStore:
         return next((deepcopy(value) for value in self.slots.values()
                      if value.customer_id == task.customer_id and value.task_id == task.task_id), None)
 
-    async def prior_waiters(self, task):
-        result = []
-        for prior in self.tasks.values():
-            if prior.task_id == task.task_id:
-                break
-            if prior.customer_id == task.customer_id and prior.state in {"RECEIVED", "QUEUED", "READY"}:
-                result.append(deepcopy(prior))
-        return result
-
     async def claim_slot(self, deployment_id, task, snapshot):
         key = (task.customer_id, snapshot.robot_binding_id)
         if key in self.slots or await self.task_allocation(task) or snapshot.customer_id != task.customer_id:

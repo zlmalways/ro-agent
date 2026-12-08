@@ -14,7 +14,6 @@ from robot_agent.domain.models import (
 )
 from robot_agent.domain.errors import error_code, make_error, public_error, stop_task
 from robot_agent.domain.conversation import conversation_interaction
-from robot_agent.domain.robot_report import RobotReportError
 from robot_agent.domain.validation import validate_plan
 
 from .scheduling import schedule
@@ -969,27 +968,6 @@ class TaskService:
         if busy is not False:
             return "机器人忙闲状态尚未确认", None, None
 
-        waiters = await tx.workflow_waiters(customer_id, binding_id)
-        if waiters["bound"]:
-            return "机器人在忙", None, None
-        if waiters["unbound"]:
-            # A queued, unassigned task gets the sole available robot under
-            # normal scheduling. Do not let an explicit reservation jump it.
-            online = self.robot.connected_robots(customer_id)
-            allocations = await tx.allocations(customer_id)
-            for other in await tx.customer_bindings(customer_id):
-                key = other["binding_id"]
-                if (key == binding_id or key in allocations or other["isolation_reason"]
-                        or online.get(key) != other["connection_generation"]):
-                    continue
-                try:
-                    other_snapshot = await self.resources.workflow_snapshot(tx, context, other)
-                except RobotReportError:
-                    continue
-                if other_snapshot.readiness.get("busy") is False:
-                    break
-            else:
-                return "机器人在忙", None, None
         return "", None, snapshot
 
     async def workflow_availability(self, context, binding_id):
@@ -1572,6 +1550,9 @@ class TaskService:
                 return denied("REVALIDATION_REQUIRED")
             if snapshot.valid_until is not None and datetime.now(timezone.utc) >= snapshot.valid_until:
                 return denied("RESOURCE_EXPIRED")
+            latest_allocation = await tx.task_allocation(current)
+            if latest_allocation is None or latest_allocation.allocation_id != allocation.allocation_id:
+                return denied("ALLOCATION_LOST")
             latest = await tx.approvals(current)
             if latest != approvals:
                 return denied("APPROVAL_CHANGED")

@@ -130,10 +130,11 @@ async def test_task_allocation_plan_and_command_have_distinct_lifetimes(fleet):
     approved = await service.decide(
         ADMIN, view.task_id, view.version, "approve", "approve", plan_id=view.plan_id
     )
-    assert approved.allocation_robot_binding_id == "test-binding"
+    assert approved.state == "READY" and approved.allocation_robot_binding_id is None
     await service.dispatch_next("test-deployment")
     running = await service.get(USER, view.task_id)
-    assert running.result_summary[0]["robot_binding_id"] == "test-binding"
+    assert running.allocation_robot_binding_id == "test-binding"
+    assert running.result_summary[0]["robot_binding_id"] == running.allocation_robot_binding_id
     await connect("B")
     history = await service.history(USER, limit=10, before=None)
     assert history["tasks"][0]["plan_robot_binding_id"] == "test-binding"
@@ -159,11 +160,22 @@ async def test_actual_robot_catalog_is_grounded_in_registered_capability(fleet):
 async def test_clarification_and_cancel_display_no_current_allocation(fleet):
     service, _, _, _, _, _, connect = fleet
     await connect("A")
-    service.planner.value = {"outcome": "clarify", "question": "去哪？", "required_slots": ["location"]}
-    view = await submit_and_plan(service, USER, INPUT, "clarify")
-    assert view.state == "NEEDS_CLARIFICATION"
+    plan = service.planner.value
+    service.planner.value = {"outcome": "reply", "text": "去哪？"}
+    view = await submit_and_plan(service, USER, replace(INPUT, text="移动一下"), "ask")
+    assert view.state == "REPLIED" and view.interaction["can_message"]
     assert view.allocation_robot_binding_id is None and view.plan_robot_binding_id is None
-    cancelled = await service.cancel(USER, view.task_id, view.version, "cancel-question")
+    assert any(m["role"] == "assistant" and m["content"] == "去哪？" for m in view.messages)
+
+    service.planner.value = plan
+    service.policy.result = "require_confirmation"
+    answer = await service.message(USER, view.task_id, INPUT, "answer")
+    await service.schedule_pending(service.store.deployment_id, task_id=answer.turn_id)
+    planned = await service.get(USER, view.task_id)
+    assert planned.task_id == view.task_id and planned.turn_id == answer.turn_id != view.turn_id
+    assert [m["content"] for m in planned.messages if m["role"] == "user"] == ["移动一下", INPUT.text]
+    assert planned.state == "WAITING_APPROVAL" and planned.plan_robot_binding_id == "test-binding"
+    cancelled = await service.cancel(USER, planned.task_id, planned.version, "cancel-follow-up")
     assert cancelled.state == "CANCELLED" and cancelled.allocation_robot_binding_id is None
 
 
@@ -171,7 +183,10 @@ async def test_queued_task_is_not_shown_as_allocated(fleet):
     service, _, _, _, _, _, connect = fleet
     await connect("A")
     first = await submit_and_plan(service, USER, INPUT, "first")
+    await service.dispatch_next(service.store.deployment_id)
+    running = await service.get(USER, first.task_id)
+    assert running.allocation_robot_binding_id == "test-binding"
+    assert running.result_summary[0]["robot_binding_id"] == "test-binding"
     second = await submit_and_plan(service, USER, INPUT, "second")
-    assert first.allocation_robot_binding_id == "test-binding"
     assert second.state == "QUEUED"
     assert second.allocation_robot_binding_id is None and second.plan_robot_binding_id is None

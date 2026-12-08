@@ -59,7 +59,14 @@ async def test_reserve_from_two_pages_and_release(configuration, postgres_store,
                 await page.locator('[data-binding-id="test-binding"]').click()
                 await expect(page.get_by_role("button", name="选用此方案")).to_be_enabled()
 
+            # Let both pages submit before either can observe the other page's reservation.
+            submitted = asyncio.Barrier(2)
+            async def send_together(route):
+                await asyncio.wait_for(submitted.wait(), 5)
+                await route.continue_()
+
             async def choose(page):
+                await page.route("**/reserve", send_together, times=1)
                 async with page.expect_response(lambda r: r.url.endswith("/reserve")) as response:
                     await page.get_by_role("button", name="选用此方案").click()
                 return await response.value
@@ -481,7 +488,8 @@ async def test_workflow_survives_restart_as_history(configuration, postgres_stor
             await fresh_link.close()
 
 
-async def test_queued_task_blocks_only_the_robot_it_would_use(configuration, postgres_store):
+@pytest.mark.parametrize("race", [False, True], ids=["waiting", "competing"])
+async def test_queue_and_pinned_plan_do_not_reserve_the_robot(configuration, postgres_store, race):
     # Use real queue records and robot reports. Read inside the same transaction
     # so the background scheduler cannot advance the fixture between assertions.
     add_b(configuration)
@@ -498,8 +506,8 @@ async def test_queued_task_blocks_only_the_robot_it_would_use(configuration, pos
                         state="QUEUED", unit_id="queue-unit")
             await tx.insert_task(task)
             reason, _, _ = await service._workflow_availability(tx, context, "test-binding")
-            assert reason == "机器人在忙"
-            # Pin this waiting task to A. B must remain eligible even while A waits.
+            assert not reason
+            # A plan can name A before the task actually takes its lock.
             binding = await tx.get_binding(context.customer_id, "test-binding")
             snap = await service.resources.workflow_snapshot(tx, context, binding)
             step = PlanStep("s1", "move_to", {"location": "研发桌一"}, (), (snap.waypoints["研发桌一"],))
@@ -509,15 +517,31 @@ async def test_queued_task_blocks_only_the_robot_it_would_use(configuration, pos
             base_url=address.replace("ws:", "http:"), headers={"Authorization": "Bearer web"}, trust_env=False
         ) as web:
             url = "/api/robot-agent/robots/"
-            assert not (await web.get(url + "test-binding/workflow-availability")).json()["available"]
+            assert (await web.get(url + "test-binding/workflow-availability")).json()["available"]
             assert (await web.get(url + "binding-b/workflow-availability")).json()["available"]
             flow = await web.post(url + "test-binding/workflows", json={
                 "name": "测试等待中的机器人", "steps": [{"action":"move_to", "args":{"location":"研发桌一"}}]})
             flow.raise_for_status()
-            response = await web.post(url + "test-binding/workflows/" + flow.json()["workflow_id"] + "/reserve",
-                                      headers={"Idempotency-Key":"while-queued"}, json={"expected_version":1})
-            assert response.status_code == 409 and response.json()["detail"] == "机器人在忙"
-            assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard") == 0
+            reserve_request = web.post(url + "test-binding/workflows/" + flow.json()["workflow_id"] + "/reserve",
+                                       headers={"Idempotency-Key": "while-queued"}, json={"expected_version": 1})
+            async def claim_for_dispatch():
+                async with service.store.system_unit_of_work() as tx:
+                    waiting = await tx.load_task(task.task_id, for_update=True)
+                    return await service._claim_first_action(tx, waiting, waiting.snapshot)
+
+            if race:
+                response, ordinary_won = await asyncio.gather(reserve_request, claim_for_dispatch())
+            else:
+                response, ordinary_won = await reserve_request, False
+            if ordinary_won:
+                assert response.status_code == 409, response.text
+                owner = task.task_id
+            else:
+                assert response.status_code == 200, response.text
+                owner = response.json()["task_id"]
+            holders = await postgres_store.pool.fetch("SELECT binding_id, task_id FROM ra_execution_guard")
+            assert [tuple(row) for row in holders] == [("test-binding", owner)]
+            assert app.state.robot.sessions[context.customer_id, "test-binding"].allocation.task_id == owner
             assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
 
 

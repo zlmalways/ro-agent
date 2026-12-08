@@ -45,10 +45,12 @@ async def test_dlv_cancel_write_uses_existing_wire_frame(persisted_service):
     service, _ = persisted_service
     robot = Dlv0Robot(service=service, write_gate=TestWriteGate(), max_frame_bytes=8192)
     service.robot = robot
-    session, frames = await connect_session(robot)
+    session, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
     await service.dispatch_next("test-deployment")
     current = await service.get(CONTEXT, view.task_id)
+    assert current.state == "RUNNING" and session.allocation.task_id == current.turn_id
+    assert len(frames) == 1 and frames[0]["type"] == "command"
     final = await service.cancel(CONTEXT, view.task_id, current.version, "cancel-key")
     assert final.state == "CANCEL_REQUESTED"
     assert frames[-1] == {"type": "cancel", "cmd_id": frames[0]["cmd_id"]}

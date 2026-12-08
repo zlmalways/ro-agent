@@ -3,6 +3,7 @@ from tests.fixtures.submission import submit_and_plan
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import json
 import socket
 
@@ -14,7 +15,7 @@ from websockets.asyncio.client import connect
 
 from robot_agent.adapters.dlv0 import Dlv0Robot
 from robot_agent.api.robot_ws import router
-from robot_agent.domain.models import Command, Task, TrustedContext, TaskInput
+from robot_agent.domain.models import Task, TrustedContext, TaskInput
 
 
 pytestmark = pytest.mark.integration
@@ -66,20 +67,36 @@ async def test_stale_connection_does_not_update(ws_robot, postgres_store):
     assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "SUCCEEDED"
 
 
-async def test_cancel_checks_original_command_connection(ws_robot):
-    _, robot = ws_robot
-    old, old_frames = await connect_session(robot)
-    current, current_frames = await connect_session(robot)
-
-    def command(session):
-        return Command("stop-target", "task", "test-customer", "unit", "plan", "step",
-                       "test-binding", "move_to", {}, session.generation)
-
-    rejected = await robot.cancel(command(old))
-    assert not rejected.sent and not rejected.may_have_sent
-    assert old_frames == current_frames == []
-    assert (await robot.cancel(command(current))).sent
-    assert current_frames == [{"type": "cancel", "cmd_id": "stop-target"}]
+async def test_only_current_lock_owner_can_stop_its_command(ws_robot):
+    service, robot = ws_robot
+    old, _ = await connect_session(robot, busy=False)
+    current, frames = await connect_session(robot, busy=False)
+    first = await submit_and_plan(service, CONTEXT, TaskInput("first", "web", "test", ""), "first")
+    await service.dispatch_next("test-deployment")
+    command = current.execution.commands[-1]
+    assert command.task_id == first.turn_id and frames[-1]["cmd_id"] == command.command_id
+    assert not (await robot.cancel(replace(command, dispatch_generation=old.generation))).sent
+    assert (await robot.cancel(command)).sent
+    assert frames[-1] == {"type": "cancel", "cmd_id": command.command_id}
+    await robot.handle(current, {"type":"cmd_status", "cmd_id":command.command_id, "state":"succeeded"})
+    assert current.allocation.task_id == command.task_id
+    await service.dispatch_next("test-deployment")
+    last = current.execution.commands[-1]
+    assert last.command_id != command.command_id
+    count = len(frames)
+    assert (await robot.cancel(command)).reason_code == "CURRENT_ACTION_CHANGED"
+    assert len(frames) == count
+    await robot.handle(current, {"type":"cmd_status", "cmd_id":last.command_id, "state":"failed"})
+    assert current.allocation is None
+    count = len(frames)
+    assert (await robot.cancel(command)).reason_code == "ALLOCATION_LOST"
+    assert len(frames) == count
+    await submit_and_plan(service, CONTEXT, TaskInput("second", "web", "test", ""), "second")
+    await service.dispatch_next("test-deployment")
+    count = len(frames)
+    assert current.allocation.task_id != command.task_id
+    assert (await robot.cancel(command)).reason_code == "ALLOCATION_LOST"
+    assert len(frames) == count
 
 
 async def test_disconnect_between_selection_and_claim(ws_robot, postgres_store):
@@ -180,15 +197,19 @@ async def test_late_disconnect_cleanup_cannot_release_new_allocation(ws_robot, p
 
 async def test_cross_customer_cmd_rejected(ws_robot, postgres_store):
     service, robot = ws_robot
-    owner, frames = await connect_session(robot)
+    owner, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
     await service.dispatch_next("test-deployment")
     await postgres_store.pool.execute("""INSERT INTO ra_robot_bindings (customer_id,binding_id,wire_robot_id,enabled)
         VALUES ('other-customer','other-binding','other-robot',true)""")
     other = await robot.register({"customer_id": "other-customer", "binding_id": "other-binding", "wire_robot_id": "other-robot"},
                                  {"type": "hello", "robot_id": "other-robot", "skills": ["move_to"]}, lambda frame: None)
-    await robot.handle(other, {"type": "cmd_status", "cmd_id": frames[0]["cmd_id"], "state": "succeeded"})
+    command, = frames
+    receipt = {"type": "cmd_status", "cmd_id": command["cmd_id"], "state": "succeeded"}
+    await robot.handle(other, receipt)
     assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "NONE"
+    await robot.handle(owner, receipt)
+    assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "SUCCEEDED"
 
 
 async def test_hello_id_mismatch_rejected(ws_robot, postgres_store):
@@ -250,7 +271,7 @@ async def test_authenticated_robot_ws_uses_single_read_loop(ws_robot):
     async with live_app(app) as base:
         async with connect(base + "/api/voice/robot/ws?robot_id=test-robot", additional_headers={"x-robot-token": "test-token"}, proxy=None) as ws:
             assert json.loads(await asyncio.wait_for(ws.recv(), 5)) == {"type": "state", "state": "ready", "protocol": "dlv/0", "robot_id": "test-robot"}
-            await ws.send(json.dumps(HELLO))
+            await ws.send(json.dumps({**HELLO, "busy": False}))
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
             view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
             await service.dispatch_next("test-deployment")
