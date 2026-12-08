@@ -972,8 +972,11 @@ class TaskService:
 
     async def workflow_availability(self, context, binding_id):
         async with self.store.system_unit_of_work() as tx:
-            reason, pending, _ = await self._workflow_availability(tx, context, binding_id)
-            return {"available": not reason, "reason": reason, "pending": pending}
+            return await self.workflow_availability_in(tx, context, binding_id)
+
+    async def workflow_availability_in(self, tx, context, binding_id):
+        reason, pending, _ = await self._workflow_availability(tx, context, binding_id)
+        return {"available": not reason, "reason": reason, "pending": pending}
 
     async def reserve_workflow(self, context, binding_id, workflow_id, expected_version, request_key):
         if not request_key:

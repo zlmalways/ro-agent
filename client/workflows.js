@@ -1,6 +1,6 @@
 'use strict';
 
-function createFleetWorkflows({request, refresh, node}) {
+function createFleetWorkflows({request, node}) {
   const el = id => document.getElementById('workflow-' + id);
   const editor = el('editor');
   const kinds = {
@@ -51,6 +51,7 @@ function createFleetWorkflows({request, refresh, node}) {
       el('start').onclick = () => updateReservation('/robots/' + encodeURIComponent(next.robot.binding_id) +
         '/workflow-tasks/' + encodeURIComponent(held.task_id) + '/start', {expected_version:held.version},
         '已接受启动请求。');
+      el('release').disabled = !current;
       el('release').onclick = () => updateReservation('/tasks/' + encodeURIComponent(held.task_id) + '/cancel',
         {expected_version:held.version, expected_turn_id:held.task_id}, '已取消占用。');
     }
@@ -96,7 +97,6 @@ function createFleetWorkflows({request, refresh, node}) {
         /[\u3400-\u9fff]/.test(error.code || '') ? error.code : error.message;
     } finally {
       changing = false;
-      if (detail?.robot.binding_id === bindingId) await refresh();
     }
   }
   function targets(selected) {
@@ -167,7 +167,6 @@ function createFleetWorkflows({request, refresh, node}) {
       });
       if (draft !== active) return;
       close();
-      await refresh();
     } catch (error) {
       if (draft === active) el('editor-status').textContent =
         typeof error.code === 'string' && /[\u3400-\u9fff]/.test(error.code) ? error.code : error.message;

@@ -158,9 +158,15 @@ class Resources:
             capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
         return await self._snapshot(context, binding, environment, capability)
 
-    async def _snapshot(self, context, binding, environment, capability):
+    def _current_report(self, context, binding):
+        if self.reported_state is None:
+            return {}
+        return self.reported_state(context.customer_id, binding["binding_id"], binding["connection_generation"])
+
+    async def _snapshot(self, context, binding, environment, capability, *, observations=None):
         generation = binding["connection_generation"]
-        observations = self.reported_state(context.customer_id, binding["binding_id"], generation) if self.reported_state else {}
+        if observations is None:
+            observations = self._current_report(context, binding)
         _validate_observations(observations)
         now = datetime.now(timezone.utc)
 
@@ -249,16 +255,30 @@ class Resources:
 
     async def list_robots(self, context):
         async with self.store.system_unit_of_work() as tx:
+            return [item.robot for item in await self.fleet_details(tx, context)]
+
+    async def fleet_details(self, tx, context, binding_ids=None):
+        if binding_ids is None:
             bindings = await tx.customer_bindings(context.customer_id, include_disabled=True)
-        return [(await self.robot_detail(context, row["binding_id"])).robot for row in bindings]
+        else:
+            bindings = []
+            for binding_id in sorted(binding_ids):
+                binding = await tx.get_binding(context.customer_id, binding_id)
+                if binding is not None:
+                    bindings.append(binding)
+        return [await self._robot_detail(tx, context, row) for row in bindings]
 
     async def robot_detail(self, context, binding_id):
         async with self.store.system_unit_of_work() as tx:
             binding = await tx.get_binding(context.customer_id, binding_id)
             if binding is None:
                 raise PermissionError("RESOURCE_BINDING_DENIED")
-            environment = await tx.current_resource(context.customer_id, binding_id, "environment")
-            capability = await tx.current_resource(context.customer_id, binding_id, "capability")
+            return await self._robot_detail(tx, context, binding)
+
+    async def _robot_detail(self, tx, context, binding):
+        binding_id = binding["binding_id"]
+        environment = await tx.current_resource(context.customer_id, binding_id, "environment")
+        capability = await tx.current_resource(context.customer_id, binding_id, "capability")
         issues = []
         if not binding["enabled"]:
             issues.append("DISABLED")
@@ -268,13 +288,16 @@ class Resources:
             issues.append("CREDENTIAL_MISSING")
         snapshot = None
         last_report = {}
+        observations = self._current_report(context, binding)
+        # Registration seeds the current session's report; disconnect removes it.
+        connected = bool(observations) if self.reported_state is not None else (
+            self.connected_robots is not None
+            and self.connected_robots(context.customer_id).get(binding_id) == binding["connection_generation"])
         try:
-            snapshot = await self._snapshot(context, binding, environment, capability)
+            snapshot = await self._snapshot(context, binding, environment, capability, observations=observations)
             last_report = {key: value for key, value in snapshot.readiness_evidence.items() if key in REPORT_FIELDS}
         except RobotReportError:
             issues.append("REPORT_INVALID")
-        connected = self.connected_robots is not None and \
-            self.connected_robots(context.customer_id).get(binding_id) == binding["connection_generation"]
         if not connected:
             issues.append("OFFLINE")
         if issues:

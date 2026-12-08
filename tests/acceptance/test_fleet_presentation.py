@@ -2,7 +2,6 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 import json
 import os
 
@@ -14,7 +13,7 @@ from websockets.exceptions import ConnectionClosed
 
 from robot_agent.deployment import build_app
 from tests.acceptance.test_scheduling import add_b, platform, robot_link
-from tests.e2e.test_dashboard import login
+from tests.fixtures.fleet import open_fleet
 from tests.fixtures.submission import wait_for_task
 from tests.integration.test_robot_ws import live_app
 
@@ -53,8 +52,7 @@ async def test_missing_credentials_and_restart_do_not_clear_other_restrictions(
                     try:
                         page = await browser.new_page()
                         await page.goto(base.replace("ws:", "http:"))
-                        await login(page, "web")
-                        await page.get_by_role("link", name="舰队", exact=True).click()
+                        await open_fleet(page, "web")
                         await expect(page.locator("#robot-fields")).to_contain_text("平台未配置机器人连接凭据")
                         await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
                     finally:
@@ -156,7 +154,7 @@ async def test_invalid_wire_report_only_closes_bad_robot(configuration, postgres
             assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
 
 
-async def test_browser_robot_switch_late_reply_failure_and_history(configuration, postgres_store, tmp_path):
+async def test_browser_switch_shows_selected_robot_and_clears_on_account_change(configuration, postgres_store, tmp_path):
     add_b(configuration)
     configuration["users"].append(
         {"customer_id": "other", "actor_id": "other-user", "roles": [], "token_env": "TOKEN_B"}
@@ -174,79 +172,20 @@ async def test_browser_robot_switch_late_reply_failure_and_history(configuration
                 errors = []
                 page.on("pageerror", lambda e: errors.append(str(e)))
                 await page.goto(base.replace("ws:", "http:"))
-                await login(page, "web")
-                await page.get_by_role("link", name="舰队", exact=True).click()
+                await open_fleet(page, "web")
                 await page.locator('[data-binding-id="test-binding"]').click()
                 await expect(page.locator("#robot-fields")).to_contain_text("研发桌一")
                 await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
-                delayed = asyncio.Event()
-                release = asyncio.Event()
-
-                async def late_b(route):
-                    reply = await route.fetch()
-                    delayed.set()
-                    await release.wait()
-                    await route.fulfill(response=reply)
-
-                await page.route("**/api/robot-agent/robots/binding-b", late_b)
-                await page.locator('[data-binding-id="binding-b"]').click()
-                await asyncio.wait_for(delayed.wait(), 5)
-                await expect(page.locator("#robot-fields")).not_to_be_empty()
-                await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                await expect(page.locator("#robot-status")).to_contain_text("历史")
-                await page.locator('[data-binding-id="test-binding"]').click()
-                await expect(page.locator("#robot-fields")).to_contain_text("研发桌一")
-                release.set()
-                await page.unroute_all(behavior="wait")
-                await expect(page.locator("#robot-fields")).not_to_contain_text("B的地点")
                 await page.locator('[data-binding-id="binding-b"]').click()
                 await expect(page.locator("#robot-fields")).to_contain_text("离线")
                 await expect(page.locator("#robot-fields")).not_to_contain_text("B的地点")
-                await expect(page.locator("#robot-fields")).not_to_contain_text("历史上报航点")
+                await expect(page.locator("#robot-fields")).not_to_contain_text("研发桌一")
                 await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                await page.screenshot(path=str(tmp_path / "fleet-offline-history.png"), full_page=True)
-                await postgres_store.pool.execute("UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,value}','7') WHERE binding_id='binding-b'")
-                await page.locator("#refresh-robot").click()
-                await expect(page.locator("#robot-fields")).not_to_contain_text("上报资料有误")
-                await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                # A recovered list is not enough: until details return, no stale ready display.
-                await page.route("**/api/robot-agent/robots/test-binding", lambda route: route.abort())
                 await page.locator('[data-binding-id="test-binding"]').click()
-                await expect(page.locator("#robot-status")).to_contain_text("资料未更新")
-                await expect(page.locator("#robot-fields")).not_to_be_empty()
-                await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                await expect(page.locator("#robot-status")).to_contain_text("历史")
-                await page.unroute_all(behavior="wait")
-                received = asyncio.Event()
-                recover = asyncio.Event()
-
-                async def delay_a(route):
-                    received.set()
-                    await recover.wait()
-                    await route.continue_()
-
-                await page.route("**/api/robot-agent/robots/test-binding", delay_a)
-                await page.locator("#refresh-robot").click()
-                await asyncio.wait_for(received.wait(), 5)
-                await expect(page.locator("#robot-fields")).not_to_be_empty()
-                await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                await expect(page.locator("#robot-status")).to_contain_text("历史")
-                await expect(page.locator("#robot-status")).to_contain_text("尚未确认")
-                recover.set()
-                await page.unroute_all(behavior="wait")
+                await expect(page.locator("#robot-fields")).to_contain_text("研发桌一")
                 await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
-                # Expired report is unknown, and old names are explicitly history.
-                stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-                await postgres_store.pool.execute(
-                    "UPDATE ra_robot_bindings SET observations=jsonb_set(observations,'{nav_server_ready,received_at}',to_jsonb($1::text)) WHERE binding_id='test-binding'",
-                    stale,
-                )
-                await page.locator("#refresh-robot").click()
-                await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
-                await expect(page.locator("#robot-fields")).to_contain_text("尚未确认")
                 # Changing customer clears both robot list and detail.
-                await login(page, "device-b")
-                await page.get_by_role("link", name="舰队", exact=True).click()
+                await open_fleet(page, "device-b")
                 await expect(page.locator("#robot-list")).to_be_empty()
                 await expect(page.locator("#robot-status")).to_contain_text("尚未登记")
                 assert not errors
@@ -265,8 +204,7 @@ async def test_browser_task_target_does_not_follow_viewed_robot(configuration, p
             try:
                 page = await browser.new_page()
                 await page.goto(base.replace("ws:", "http:"))
-                await login(page, "web")
-                await page.get_by_role("link", name="舰队", exact=True).click()
+                await open_fleet(page, "web")
                 await page.locator('[data-binding-id="binding-b"]').click()
                 await expect(page.locator("#robot-fields")).to_contain_text("binding-b")
                 await page.locator("#sidebar-new").click()

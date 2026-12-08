@@ -13,7 +13,8 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.acceptance.test_scheduling import platform
-from tests.e2e.test_dashboard import login, submit
+from tests.fixtures.fleet import open_fleet
+from tests.fixtures.submission import wait_for_task
 
 
 pytestmark = pytest.mark.integration
@@ -70,8 +71,7 @@ async def test_hello_only_formal_http_ws_database_desktop_mobile_and_plan(
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     await page.goto(base.replace("ws:", "http:"))
-                    await login(page, "web")
-                    await page.get_by_role("link", name="舰队", exact=True).click()
+                    await open_fleet(page, "web")
                     await page.locator('[data-binding-id="test-binding"]').click()
                     await expect(page.locator("#robot-fields")).to_contain_text("研发桌一")
                     await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
@@ -81,15 +81,17 @@ async def test_hello_only_formal_http_ws_database_desktop_mobile_and_plan(
                     await page.screenshot(path=str(tmp_path / "hello-only-mobile.png"), full_page=True)
 
                     await page.set_viewport_size({"width": 1440, "height": 1000})
-                    await submit(page, "移动到研发桌一")
-                    identifier = await page.locator("#task-id").text_content()
-                    task_response = await web.get("/api/robot-agent/tasks/" + identifier)
-                    task_response.raise_for_status()
-                    task = task_response.json()
+                    await page.locator("#sidebar-new").click()
+                    await page.get_by_label("任务指令").fill("移动到研发桌一")
+                    async with page.expect_response(lambda response: response.url.endswith("/messages")) as sent:
+                        await page.locator("#send").click()
+                    response = await sent.value
+                    assert response.status == 202
+                    task = await wait_for_task(web, (await response.json())["task_id"], states={"READY"})
                     assert task["state"] == "READY"
                     assert task["plan_robot_binding_id"] == "test-binding"
                     assert task["plan_steps"][0]["args"] == {"location": "研发桌一"}
-                    await expect(page.locator("#plan")).to_contain_text("研发桌一")
+                    await expect(page.locator("#conversation")).to_contain_text("导航到：研发桌一")
                     assert len(prompts) == 1 and prompts[0]["waypoints"] == ["研发桌一"]
                     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
                     with pytest.raises(TimeoutError):

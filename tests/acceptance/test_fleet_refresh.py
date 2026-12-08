@@ -1,13 +1,14 @@
-"""Step 26: hold real HTTP replies; never substitute list/detail success payloads."""
+"""Exercise fleet updates through real browser subscriptions and robot reports."""
 import asyncio
 import json
 from contextlib import asynccontextmanager
 
 from playwright.async_api import async_playwright, expect
+import httpx
 import pytest
 
 from tests.acceptance.test_scheduling import add_b, platform, robot_link
-from tests.e2e.test_dashboard import login
+from tests.fixtures.fleet import open_fleet
 
 pytestmark = pytest.mark.integration
 
@@ -22,163 +23,254 @@ async def fleet_page(configuration, store, tmp_path):
             page=await browser.new_page()
             errors=[]
             page.on('pageerror',lambda e: errors.append(str(e)))
-            # Only manual refreshes in these race tests; normal rendering/time remain live.
-            await page.add_init_script("const interval=window.setInterval; window.setInterval=(f,t,...a)=>t===4000 ? 0 : interval(f,t,...a);")
             try:
                 await page.goto(base.replace('ws:','http:'))
-                await login(page,'web')
-                await page.get_by_role('link',name='舰队',exact=True).click()
+                await open_fleet(page, 'web')
                 await page.locator('[data-binding-id="test-binding"]').click()
                 await expect(page.locator('#robot-fields')).to_contain_text('已就绪')
+                # Wait for the selected robot's initial pushed view before changing DB state.
+                await expect(page.locator('[data-binding-id="test-binding"]')).to_contain_text('机器人空闲')
                 yield app,base,web,ws,page
                 assert not errors
             finally:
                 await browser.close()
 
 
-async def historical_pair(page):
-    await expect(page.locator('#robot-fields')).to_contain_text('研发桌一')
-    await expect(page.locator('#robot-fields')).not_to_contain_text('已就绪')
-    await expect(page.locator('#robot-status')).to_contain_text('历史')
-    await expect(page.locator('#robot-status')).to_contain_text('尚未确认')
-    await expect(page.locator('[data-binding-id="binding-b"]')).not_to_contain_text('已停用')
+async def test_stream_sends_only_a_when_b_is_selected(configuration, postgres_store, tmp_path):
+    add_b(configuration)
+    async with platform(configuration, postgres_store, tmp_path) as (app, base, web, _):
+        async with robot_link(app, base) as a, robot_link(app, base, name="robot-b", token="device-b", binding="binding-b"):
+            async with web.stream("GET", "/api/robot-agent/fleet/stream?selected=binding-b",
+                                  headers={"X-Fleet-Updates":"per-robot"}) as response:
+                response.raise_for_status()
+                lines = response.aiter_lines()
+                first = json.loads(await anext(lines))
+                assert len(first["robots"]) == 2 and first["detail"]["robot"]["binding_id"] == "binding-b"
+                await a.close()
+                async with asyncio.timeout(4):
+                    async for line in lines:
+                        if line.strip():
+                            update = json.loads(line)
+                            break
+                assert [r["binding_id"] for r in update["updates"]] == ["test-binding"]
+                assert not update["updates"][0]["connected"]
+                assert not ({"detail", "robots"} & update.keys())
 
 
-@pytest.mark.parametrize('held',['list','detail'])
-async def test_full_refresh_waits_for_both_before_publishing(configuration,postgres_store,tmp_path,held):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,ws,page):
-        await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='binding-b'")
-        await ws.send(json.dumps({'type':'readiness','nav_server_ready':False}))
-        arrived,release=asyncio.Event(),asyncio.Event()
-        async def hold(route):
-            reply=await route.fetch()
-            arrived.set()
-            await release.wait()
-            await route.fulfill(response=reply)
-        await page.route('**/api/robot-agent/robots'+('' if held=='list' else '/test-binding'),hold)
-        try:
-            await page.locator('#refresh-robot').click()
-            await asyncio.wait_for(arrived.wait(),5)
-            await historical_pair(page)
-            await page.screenshot(path=str(tmp_path/f'waiting-{held}.png'),full_page=True)
-        finally:
-            release.set()
-            await page.unroute_all(behavior='wait')
-        await expect(page.locator('[data-binding-id="binding-b"]')).to_contain_text('已停用')
-        await expect(page.locator('#robot-fields')).to_contain_text('未就绪')
-        await expect(page.locator('#robot-status')).to_contain_text('本次读取')
+async def test_fleet_subscription_reconnect_and_customer_scope(configuration, postgres_store, tmp_path):
+    configuration["users"].append({"customer_id":"elsewhere", "actor_id":"other", "roles":["user"],
+                                   "token_env":"TOKEN_B"})
+    async with platform(configuration, postgres_store, tmp_path) as (app, base, web, _):
+        path = "/api/robot-agent/fleet/stream?selected=test-binding"
+        assert (await web.get(path, headers={"Authorization":"Bearer invalid"})).status_code == 401
+        async with robot_link(app, base) as robot:
+            async with web.stream("GET", path) as first:
+                first.raise_for_status()
+                initial = json.loads(await anext(first.aiter_lines()))
+                assert initial["robots"][0]["busy"] is False
+            await robot.close()
+            async with asyncio.timeout(3):
+                while (await web.get("/api/robot-agent/robots/test-binding")).json()["robot"]["connected"]:
+                    await asyncio.sleep(.01)
+            async with web.stream("GET", path) as second:
+                second.raise_for_status()
+                current = json.loads(await anext(second.aiter_lines()))
+                assert not current["robots"][0]["connected"]
+                assert current["detail"]["snapshot"] is None
+            async with httpx.AsyncClient(base_url=web.base_url, trust_env=False) as peer:
+                async with peer.stream("GET", path, headers={"Authorization":"Bearer device-b"}) as response:
+                    response.raise_for_status()
+                    assert json.loads(await anext(response.aiter_lines())) == {"robots":[], "detail":None}
 
 
-@pytest.mark.parametrize('failed',['list','detail'])
-async def test_either_query_failure_keeps_both_old_and_retry_recovers(configuration,postgres_store,tmp_path,failed):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,_,page):
-        await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='binding-b'")
-        await page.route('**/api/robot-agent/robots'+('' if failed=='list' else '/test-binding'),lambda r:r.abort())
-        await page.locator('#refresh-robot').click()
-        await expect(page.locator('#robot-status')).to_contain_text('资料未更新')
-        await historical_pair(page)
-        await page.screenshot(path=str(tmp_path/f'failed-{failed}.png'),full_page=True)
-        await page.unroute_all(behavior='wait')
-        await page.locator('#refresh-robot').click()
-        await expect(page.locator('[data-binding-id="binding-b"]')).to_contain_text('已停用')
-        await expect(page.locator('#robot-fields')).to_contain_text('已就绪')
-        await page.set_viewport_size(dict(width=390,height=844))
-        await page.screenshot(path=str(tmp_path/'refreshed-mobile.png'),full_page=True)
+@asynccontextmanager
+async def delayed_subscription(page, pattern="**/fleet/stream*"):
+    arrived, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(route):
+        arrived.set()
+        await release.wait()
+        await route.continue_()
+
+    await page.route(pattern, hold)
+    try:
+        yield arrived, release
+    finally:
+        release.set()
+        await page.unroute_all(behavior="wait")
 
 
-async def test_click_only_reads_details_and_late_other_robot_cannot_overwrite(configuration,postgres_store,tmp_path):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,_,page):
-        requests=[]
-        page.on('request',lambda r:requests.append(r.url.split('/api/robot-agent')[-1]))
-        arrived,release=asyncio.Event(),asyncio.Event()
-        async def hold(route):
-            reply=await route.fetch()
-            arrived.set()
-            await release.wait()
-            await route.fulfill(response=reply)
-        await page.route('**/api/robot-agent/robots/binding-b',hold)
-        try:
-            await page.locator('[data-binding-id="binding-b"]').click()
-            await asyncio.wait_for(arrived.wait(),5)
-            await historical_pair(page)
-            await page.locator('[data-binding-id="test-binding"]').click()
-            await expect(page.locator('#robot-fields')).to_contain_text('已就绪')
-        finally:
-            release.set()
-            await page.unroute_all(behavior='wait')
-        await expect(page.locator('#robot-fields')).to_contain_text('研发桌一')
-        await expect(page.locator('[data-binding-id="test-binding"]')).to_have_attribute('aria-pressed','true')
-        assert requests.count('/robots')==0
-        assert requests.count('/robots/binding-b')==1
-        assert requests.count('/robots/test-binding')==1
+def record_fleet_reads(page):
+    reads = []
+    def record(request):
+        if request.method == "GET" and "/api/robot-agent/" in request.url:
+            endpoint = request.url.split("/api/robot-agent/", 1)[1]
+            if endpoint.startswith(("robots", "fleet/stream")):
+                reads.append(endpoint)
+    page.on("request", record)
+    return reads
 
 
-async def test_pending_reply_cannot_restore_previous_customer(configuration,postgres_store,tmp_path):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (_,_,_,_,page):
-        arrived,release=asyncio.Event(),asyncio.Event()
-        async def hold(route):
-            reply=await route.fetch()
-            arrived.set()
-            await release.wait()
-            await route.fulfill(response=reply)
-        await page.route('**/api/robot-agent/robots/test-binding',hold)
-        try:
-            await page.locator('#refresh-robot').click()
-            await asyncio.wait_for(arrived.wait(),5)
-            await login(page,'device-b')
-            await page.get_by_role('link',name='舰队',exact=True).click()
-            await expect(page.locator('#robot-status')).to_contain_text('尚未登记')
-        finally:
-            release.set()
-            await page.unroute_all(behavior='wait')
-        await expect(page.locator('#robot-fields')).to_be_empty()
-        await expect(page.locator('#robot-list')).to_be_empty()
+async def test_reselect_escape_and_home_share_the_same_live_view(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, _, _, page):
+        reads = record_fleet_reads(page)
+        row = page.locator('[data-binding-id="test-binding"]')
+        await row.evaluate("""node => {
+            window.originalRow = node;
+            window.listChanges = [];
+            new MutationObserver(() => window.listChanges.push(node.parentElement?.textContent || ''))
+                .observe(node.parentElement, {childList:true, characterData:true, subtree:true});
+        }""")
+        await row.click()
+        await page.keyboard.press("Escape")
+        await page.get_by_role("link", name="首页", exact=True).click()
+        await expect(page.locator("#home")).to_be_visible()
+        await page.get_by_role("link", name="舰队", exact=True).click()
+        await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+        assert await row.evaluate("node => node === window.originalRow")
+        assert all("历史" not in s and "机器人空闲" in s for s in await page.evaluate("window.listChanges"))
+        assert reads == []
 
 
-async def test_reconnect_between_queries_does_not_mix_connection_generations(configuration,postgres_store,tmp_path):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (app,base,_,ws,page):
-        arrived,release=asyncio.Event(),asyncio.Event()
-        async def hold(route):
-            reply=await route.fetch()
-            arrived.set()
-            await release.wait()
-            await route.fulfill(response=reply)
-        await page.route('**/api/robot-agent/robots',hold)
-        try:
-            await page.locator('#refresh-robot').click()
-            await asyncio.wait_for(arrived.wait(),5)
+async def test_approval_setting_updates_from_push_after_write(configuration, postgres_store, tmp_path):
+    configuration["users"][0]["roles"].append("approver")
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, web, _, page):
+        toggle = page.locator("#robot-approval-toggle")
+        await expect(toggle).to_be_enabled()
+        previous = await toggle.get_attribute("aria-checked")
+        reads = record_fleet_reads(page)
+        async with page.expect_response(lambda r: r.url.endswith("/approval-bypass")) as saved:
+            await toggle.click()
+        assert (await saved.value).ok
+        expected = "false" if previous == "true" else "true"
+        await expect(toggle).to_have_attribute("aria-checked", expected)
+        await expect(toggle).to_be_enabled()
+        robot = (await web.get("/api/robot-agent/robots/test-binding")).json()
+        assert robot["approval_settings"]["enabled"] == (expected == "true")
+        assert reads == []
+
+
+async def test_manual_refresh_preserves_visible_state_until_complete_frame(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (app, _, _, ws, page):
+        reads = record_fleet_reads(page)
+        row = page.locator('[data-binding-id="test-binding"]')
+        other = page.locator('[data-binding-id="binding-b"]')
+        async with delayed_subscription(page) as (arrived, _):
+            await page.locator("#refresh-robot").click()
+            await asyncio.wait_for(arrived.wait(), 5)
+            await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='binding-b'")
+            await ws.send(json.dumps({"type":"readiness", "nav_server_ready":False}))
+            async with asyncio.timeout(3):
+                while app.state.robot.sessions["test-customer","test-binding"].observations["nav_server_ready"]["value"]:
+                    await asyncio.sleep(.01)
+            await expect(row).to_contain_text("机器人空闲")
+            await expect(row).not_to_contain_text("历史")
+            await expect(other).not_to_contain_text("已停用")
+            await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+        await expect(other).to_contain_text("已停用")
+        await expect(page.locator("#robot-fields")).to_contain_text("未就绪")
+        assert reads == ["fleet/stream?selected=test-binding"]
+
+
+@pytest.mark.parametrize("manual_retry", [False, True])
+async def test_lost_stream_marks_last_view_and_recovers(configuration, postgres_store, tmp_path, manual_retry):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, _, _, page):
+        row = page.locator('[data-binding-id="test-binding"]')
+        await page.route("**/fleet/stream*", lambda route: route.abort())
+        await page.locator("#refresh-robot").click()
+        await expect(page.locator("#robot-status")).to_contain_text("实时连接中断")
+        await expect(row).to_contain_text("历史")
+        await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
+        await expect(page.locator("#workflow-new")).to_be_disabled()
+        await expect(page.locator("#robot-approval-toggle")).to_be_disabled()
+        await page.unroute_all(behavior="wait")
+        if manual_retry:
+            await page.locator("#refresh-robot").click()
+        await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+        await expect(row).not_to_contain_text("历史")
+
+
+async def test_slow_switch_preserves_list_and_never_shows_other_robot_controls(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, _, _, page):
+        reads = record_fleet_reads(page)
+        a = page.locator('[data-binding-id="test-binding"]')
+        b = page.locator('[data-binding-id="binding-b"]')
+        async with delayed_subscription(page, "**/fleet/stream?selected=binding-b") as (arrived, _):
+            await b.click()
+            await asyncio.wait_for(arrived.wait(), 5)
+            await expect(a).to_contain_text("机器人空闲")
+            await expect(page.locator("#robot-list")).not_to_contain_text("历史")
+            await expect(b).to_have_attribute("aria-pressed", "true")
+            await expect(page.locator("#robot-status")).to_contain_text("正在读取 binding-b")
+            await expect(page.locator("#robot-fields")).to_be_empty()
+            await expect(page.locator("#workflows")).to_be_hidden()
+            await expect(page.locator("#robot-approval")).to_be_hidden()
+            await a.click()
+            await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+        await expect(a).to_have_attribute("aria-pressed", "true")
+        await expect(page.locator("#robot-fields")).to_contain_text("研发桌一")
+        assert reads == ["fleet/stream?selected=binding-b", "fleet/stream?selected=test-binding"]
+
+
+async def test_pending_stream_cannot_restore_previous_customer(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (_, _, _, _, page):
+        async with delayed_subscription(page, "**/fleet/stream?selected=test-binding") as (arrived, _):
+            await page.locator("#refresh-robot").click()
+            await asyncio.wait_for(arrived.wait(), 5)
+            await open_fleet(page, "device-b")
+            await expect(page.locator("#robot-status")).to_contain_text("尚未登记")
+        await expect(page.locator("#robot-fields")).to_be_empty()
+        await expect(page.locator("#robot-list")).to_be_empty()
+
+
+async def test_robot_reconnect_publishes_matching_list_and_detail(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (app, base, _, ws, page):
+        old_generation = await page.evaluate("fleetView.detail.robot.generation")
+        async with delayed_subscription(page) as (arrived, release):
+            await page.locator("#refresh-robot").click()
+            await asyncio.wait_for(arrived.wait(), 5)
             await ws.close()
-            async with robot_link(app,base):
+            async with robot_link(app, base):
                 release.set()
-                await page.unroute_all(behavior='wait')
-                await expect(page.locator('#robot-status')).to_contain_text('不一致')
-                await expect(page.locator('#robot-fields')).not_to_contain_text('已就绪')
-                await page.locator('#refresh-robot').click()
-                await expect(page.locator('#robot-fields')).to_contain_text('已就绪')
-        finally:
-            release.set()
-            await page.unroute_all(behavior='wait')
+                await page.wait_for_function("""old => {
+                    const row = fleetView?.robots.get('test-binding');
+                    return row?.generation > old && row.generation === fleetView.detail.robot.generation
+                        && row.generation === fleetView.detail.snapshot?.generation;
+                }""", arg=old_generation)
+                await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
 
 
-async def test_bad_list_cannot_be_overruled_by_newer_healthy_detail(configuration,postgres_store,tmp_path):
-    async with fleet_page(configuration,postgres_store,tmp_path) as (app,_,_,_,page):
-        nav = app.state.robot.sessions[('test-customer','test-binding')].observations['nav_server_ready']
-        nav['value'] = 7
-        arrived,release=asyncio.Event(),asyncio.Event()
-        async def hold(route):
-            reply=await route.fetch()
-            arrived.set()
-            await release.wait()
-            await route.fulfill(response=reply)
-        await page.route('**/api/robot-agent/robots',hold)
-        try:
-            await page.locator('#refresh-robot').click()
-            await asyncio.wait_for(arrived.wait(),5)
-            nav['value'] = True
-        finally:
-            release.set()
-            await page.unroute_all(behavior='wait')
-        await expect(page.locator('#robot-status')).to_contain_text('不一致')
-        await expect(page.locator('#robot-fields')).not_to_contain_text('已就绪')
-        await page.locator('#refresh-robot').click()
-        await expect(page.locator('#robot-fields')).to_contain_text('已就绪')
+async def test_bad_report_only_affects_its_robot_and_recovers(configuration, postgres_store, tmp_path):
+    async with fleet_page(configuration, postgres_store, tmp_path) as (app, base, _, ws, page):
+        a = page.locator('[data-binding-id="test-binding"]')
+        b = page.locator('[data-binding-id="binding-b"]')
+        await expect(b).to_contain_text("离线")
+        await b.evaluate("""button => {
+            window.otherRowChanges = 0;
+            new MutationObserver(records => window.otherRowChanges += records.length)
+                .observe(button, {attributes:true, childList:true, characterData:true, subtree:true});
+        }""")
+        # Corrupt only A's stored observation in the isolated session.
+        app.state.robot.sessions["test-customer","test-binding"].observations["nav_server_ready"]["value"] = 7
+        await ws.send(json.dumps({"type":"readiness", "busy":False}))
+        await expect(a).to_contain_text("上报资料有误")
+        assert await page.evaluate("window.otherRowChanges") == 0
+        await a.evaluate("node => window.rowA = node")
+        async with robot_link(app, base, name="robot-b", token="device-b", binding="binding-b") as other:
+            await expect(a).to_contain_text("上报资料有误")
+            await expect(b).to_contain_text("机器人空闲")
+            assert await a.evaluate("node => window.rowA === node")
+            await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
+            await expect(page.locator("#workflow-new")).to_be_disabled()
+            assert not await page.evaluate("fleetView.detail.availability.available")
+            await other.send(json.dumps({"type":"readiness", "nav_server_ready":False}))
+            await b.click()
+            await expect(page.locator("#robot-fields")).to_contain_text("未就绪")
+            await expect(page.locator("#robot-fields")).to_contain_text("B的地点")
+            await a.click()
+            await expect(page.locator("#robot-fields")).to_contain_text("上报资料有误")
+            await expect(page.locator("#robot-list")).not_to_contain_text("历史")
+        await expect(b).to_contain_text("离线")
+        await ws.send(json.dumps({"type":"readiness", "nav_server_ready":True}))
+        await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+        await expect(a).not_to_contain_text("上报资料有误")

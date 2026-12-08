@@ -17,17 +17,10 @@ from robot_agent.deployment import build_app
 from robot_agent.domain.models import Plan, PlanStep, Task
 from tests.acceptance.test_scheduling import add_b, platform, robot_link
 from tests.fixtures.submission import wait_for_task
+from tests.fixtures.fleet import open_fleet
 from tests.integration.test_robot_ws import live_app
 
 pytestmark = pytest.mark.integration
-
-
-async def open_fleet(page, token):
-    await page.get_by_role("link", name="设置").click()
-    await page.get_by_label("访问凭据").fill(token)
-    await page.get_by_role("button", name="连接服务").click()
-    await expect(page.locator("#connection-status")).to_contain_text("已连接")
-    await page.get_by_role("link", name="舰队", exact=True).click()
 
 
 async def test_reserve_from_two_pages_and_release(configuration, postgres_store, tmp_path):
@@ -255,6 +248,34 @@ async def test_stale_or_blocked_workflow_sends_no_command(reserved_workflow, pos
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
 
 
+
+async def test_observer_sees_reservation_and_release_without_refresh(reserved_workflow):
+    web, _, url, item, held = reserved_workflow
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(channel="msedge")
+        try:
+            page = await browser.new_page()
+            await page.goto(str(web.base_url))
+            await open_fleet(page, "web")
+            row = page.locator('[data-binding-id="test-binding"]')
+            await expect(row).to_contain_text("平台已占用")
+            await expect(row).to_contain_text("机器人空闲")
+            task_id = held["task_id"]
+            cancel = await web.post("/api/robot-agent/tasks/" + task_id + "/cancel",
+                                    json={"expected_version":held["version"], "expected_turn_id":task_id},
+                                    headers={"Idempotency-Key":"release-for-viewer"})
+            cancel.raise_for_status()
+            await expect(row).not_to_contain_text("平台已占用")
+            await expect(page.locator("#workflow-pending")).to_be_hidden()
+            again = await web.post(item + "/reserve", json={"expected_version":1},
+                                   headers={"Idempotency-Key":"reserve-for-viewer"})
+            again.raise_for_status()
+            await expect(row).to_contain_text("平台已占用")
+            await expect(page.locator("#workflow-pending")).to_be_visible()
+        finally:
+            await browser.close()
+
+
 async def test_first_workflow_action_reports_failure(reserved_workflow, postgres_store):
     web, robot, url, _, held = reserved_workflow
     task_id = held["task_id"]
@@ -338,10 +359,8 @@ async def test_workflow_and_ordinary_chat_share_robot(configuration, postgres_st
                     navigation = await next_command(robot)
                     running = await wait_for_task(web, ordinary, states={"RUNNING"})
                     assert running["allocation_robot_binding_id"] == "test-binding"
-                    async with page.expect_response(lambda r: r.url.endswith("/workflow-availability")) as availability:
-                        await page.get_by_role("link", name="舰队", exact=True).click()
-                    available = await availability.value
-                    assert available.ok and (await available.json())["reason"] == "机器人在忙"
+                    await page.get_by_role("link", name="舰队", exact=True).click()
+                    await page.wait_for_function("() => selectedFleetDetail()?.availability?.reason === '机器人在忙'")
                     await expect(page.locator("#robot-status")).to_contain_text("本次读取")
                     use = page.get_by_role("button", name="选用此方案")
                     await expect(use).to_have_attribute("aria-disabled", "true")

@@ -185,7 +185,8 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
                                   queue_policy=SubmissionOrderQueue(), ownership=owner,
                                   max_text_chars=limits["max_text_chars"], max_plan_steps=limits["max_plan_steps"],
                                   command_timeout_seconds=limits["command_timeout"])
-            robot = Dlv0Robot(service=service, write_gate=owner, max_frame_bytes=limits["max_frame_bytes"])
+            robot = Dlv0Robot(service=service, write_gate=owner, max_frame_bytes=limits["max_frame_bytes"],
+                              fleet_updates=store.fleet_updates)
             service.robot = robot
             resources.connected_robots = robot.connected_robots
             resources.reported_state = robot.reported_state

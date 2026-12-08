@@ -61,9 +61,12 @@ class PostgresStore:
         self._system_lock = asyncio.Lock()
         self.deployment_id = deployment_id
         self.write_available = True
+        self.fleet_updates = CustomerUpdates()
         self.task_updates = CustomerUpdates()
 
     def _publish_changes(self, tx):
+        for customer, binding in tx.fleet_changes:
+            self.fleet_updates.notify(customer, binding)
         for customer, turn_id in tx.task_changes:
             self.task_updates.notify(customer, turn_id)
 
@@ -81,13 +84,14 @@ class PostgresStore:
             raise
 
     @asynccontextmanager
-    async def read_snapshot(self, context):
+    async def read_snapshot(self, context, *, fleet=False):
         """A coherent UI projection without holding locks across multiple tasks."""
         if context is None:
             raise ValueError("customer read snapshots require TrustedContext")
         try:
             async with self.pool.acquire() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
-                yield TaskTransaction(connection, context, self.deployment_id, read_only=True)
+                transaction = SystemTaskTransaction if fleet else TaskTransaction
+                yield transaction(connection, context, self.deployment_id, read_only=True)
         except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError) as exc:
             self._storage_failed(exc)
             raise
@@ -212,6 +216,7 @@ class TaskTransaction:
         self.deployment_id = deployment_id
         self.loaded_versions = {}
         self.read_only = read_only
+        self.fleet_changes = set()
         self.task_changes = set()
 
     async def task_allocation_binding(self, task):
@@ -679,6 +684,8 @@ class TaskTransaction:
                     await self._save_command(command)
         self.loaded_versions[task.task_id] = task.version
         self.task_changes.add((task.customer_id, task.task_id))
+        if task.snapshot:
+            self.fleet_changes.add((task.customer_id, task.snapshot.robot_binding_id))
 
     async def _save_command(self, command):
         original = await self.connection.fetchrow("SELECT * FROM ra_commands WHERE customer_id=$1 AND command_id=$2",
@@ -832,6 +839,7 @@ class SystemTaskTransaction(TaskTransaction):
             _json(asdict(snapshot)), deployment_id, allocation_id)
         if status != "INSERT 0 1":
             raise ConflictError("task or robot is already allocated")
+        self.fleet_changes.add((task.customer_id, snapshot.robot_binding_id))
         self.task_changes.add((task.customer_id, task.task_id))
         return RobotAllocation(task.customer_id, task.task_id, snapshot.robot_binding_id, snapshot, allocation_id)
 
@@ -840,8 +848,13 @@ class SystemTaskTransaction(TaskTransaction):
                                              customer_id, binding_id)
         return dict(row) if row else None
 
+    async def occupied_bindings(self, customer_id, binding_ids):
+        rows = await self.connection.fetch("SELECT binding_id FROM ra_execution_guard WHERE customer_id=$1"
+                                           " AND binding_id=ANY($2::text[])", customer_id, list(binding_ids))
+        return {row["binding_id"] for row in rows}
+
     async def workflow_holder(self, context, binding_id):
-        # The fleet polls this per robot. Read the pending plan only for its owner;
+        # Read the pending plan only for its owner;
         # running tasks do not need command histories or allocation snapshots here.
         return await self.connection.fetchrow("""
             SELECT t.task_id, t.version, t.goal_text,
@@ -881,6 +894,7 @@ class SystemTaskTransaction(TaskTransaction):
             raise ConflictError("这台机器人已有同名方案，请换一个名称。") from None
         if version is None:
             raise ConflictError("方案已变化，请重新打开最新方案后再编辑。")
+        self.fleet_changes.add((customer_id, binding_id))
         return {"workflow_id": workflow_id, "name": name, "steps": steps, "version": version}
 
     async def provision_binding(self, value):
@@ -894,6 +908,8 @@ class SystemTaskTransaction(TaskTransaction):
             VALUES ($1,$2,$3,$4,$5,true)""", value["customer_id"], value["binding_id"], value["wire_robot_id"],
             value["token_env"], list(value["allowed_actions"]))
 
+        self.fleet_changes.add((value["customer_id"], value["binding_id"]))
+
     async def set_approval_bypass(self, context, binding_id, enabled, expected_version):
         row = await self.connection.fetchrow("""UPDATE ra_robot_bindings
             SET approval_bypass=$3,approval_bypass_version=approval_bypass_version+1,
@@ -902,6 +918,7 @@ class SystemTaskTransaction(TaskTransaction):
             RETURNING *""", context.customer_id, binding_id, enabled, context.actor_id, expected_version)
         if row is None:
             raise ConflictError("ROBOT_APPROVAL_SETTINGS_CHANGED")
+        self.fleet_changes.add((context.customer_id, binding_id))
         return dict(row)
 
     async def customer_bindings(self, customer_id, *, include_disabled=False):
@@ -921,6 +938,7 @@ class SystemTaskTransaction(TaskTransaction):
             context.customer_id, binding_id, kind, revision)
         await self.connection.execute("UPDATE ra_robot_bindings SET version=version+1 WHERE customer_id=$1 AND binding_id=$2",
                                       context.customer_id, binding_id)
+        self.fleet_changes.add((context.customer_id, binding_id))
         return {"binding_id": binding_id, "kind": kind, "revision": revision, "entries": dict(entries)}
 
     async def current_resource(self, customer_id, binding_id, kind):
@@ -942,6 +960,8 @@ class SystemTaskTransaction(TaskTransaction):
         await self.connection.execute("""UPDATE ra_robot_bindings SET isolation_reason=$1,
             isolation_evidence_refs=array_append(isolation_evidence_refs,$2),version=version+1
             WHERE customer_id=$3 AND binding_id=$4""", reason, evidence_id, binding["customer_id"], binding["binding_id"])
+
+        self.fleet_changes.add((binding["customer_id"], binding["binding_id"]))
 
     async def tasks_for_binding(self, binding):
         rows = await self.connection.fetch("""SELECT t.task_id FROM ra_tasks t WHERE t.customer_id=$1 AND (
@@ -967,3 +987,4 @@ class SystemTaskTransaction(TaskTransaction):
             allocation.robot_binding_id, allocation.allocation_id)
         if status == "DELETE 1":
             self.task_changes.add((allocation.customer_id, allocation.task_id))
+            self.fleet_changes.add((allocation.customer_id, allocation.robot_binding_id))

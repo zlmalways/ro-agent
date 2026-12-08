@@ -43,8 +43,7 @@ let credential = '', actorId = '',
   stateCounts = null;
 let identityEpoch = 0,
   selection = 0,
-  historyRequest = 0,
-  fleetRequest = 0;
+  historyRequest = 0;
 let pendingWrite = null,
   writing = false,
   polling = false,
@@ -52,9 +51,11 @@ let pendingWrite = null,
   micRequest = 0;
 let submission = null;
 let conversationEntered = false, creatingConversation = false, creationRequest = null;
-let fleetSelection = null, fleetLoading = false, fleetExpiry = null;
-let fleetView = null; // Last complete list/detail read; pending reads never partly replace it.
-let fleetApprovalLoaded = false, fleetApprovalSaving = false, fleetApprovalFeedback = '';
+let fleetSelection = null, fleetView = null, fleetError = '';
+let fleetStream = null, fleetReconnect = null;
+const fleetButtons = new Map();
+let fleetDetailKey = null;
+let fleetApprovalSaving = false, fleetApprovalMinVersion = 0, fleetApprovalFeedback = '';
 let returnPage = 'home';
 let lookupRequest = 0;
 const stopRequests = new Map();
@@ -187,7 +188,7 @@ function node(tag, text, className) {
   if (className) el.className = className;
   return el;
 }
-const workflows = createFleetWorkflows({request:api, refresh:() => loadRobot(), node});
+const workflows = createFleetWorkflows({request:api, node});
 const taskHistory = createTaskHistory({
   api, base, token: () => credential, taskRow: historyRow, notifyErrors: notifyNewTaskErrors,
   controlKey: row => [canStop(row), canExecutionAction(row, 'resume'), stopRequests.get(stopKey(row))?.error].join('|'),
@@ -576,17 +577,19 @@ async function loadHistory() {
 
 function resetIdentity() {
   taskHistory.reset();
+  stopFleetStream();
   identityEpoch++;
   historyRequest++;
-  fleetRequest++;
+  fleetError = '';
+  fleetDetailKey = null;
+  fleetButtons.clear();
   fleetSelection = null;
   fleetView = null;
   workflows.render(null, false);
-  fleetLoading = false;
-  fleetApprovalLoaded = fleetApprovalSaving = false;
+  fleetApprovalSaving = false;
+  fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
   renderRobotApproval();
-  clearTimeout(fleetExpiry);
   $('robot-list').replaceChildren();
   credential = '';
   actorId = '';
@@ -647,28 +650,32 @@ function robotState(robot) {
 }
 
 function renderRobotApproval() {
-  const detail = fleetView?.detail;
+  const detail = selectedFleetDetail();
   const settings = detail?.approval_settings;
   $('robot-approval').hidden = page !== 'robots' || !detail;
   $('robot-approval-target').textContent = detail ? detail.robot.wire_robot_id + ' · ' + detail.robot.binding_id : '';
-  const known = fleetApprovalLoaded && typeof settings?.enabled === 'boolean';
+  const known = !fleetError && typeof settings?.enabled === 'boolean' && settings.version >= fleetApprovalMinVersion;
   $('robot-approval-toggle').setAttribute('aria-checked', String(settings?.enabled === true));
-  $('robot-approval-toggle').disabled = !known || !settings.can_edit || fleetLoading || fleetApprovalSaving;
+  $('robot-approval-toggle').disabled = !known || !settings.can_edit || fleetApprovalSaving;
   $('robot-approval-state').textContent = fleetApprovalSaving ? '正在保存…' : !known ? '尚未确认' : settings.enabled ? '已开启' : '已关闭';
   $('robot-approval-effect').textContent = !known ? '请读取最新设置后再操作。' : settings.enabled ?
     '新计划通过检查后自动执行，无需逐次批准。' : '计划生成后，需要人工批准才会执行。';
   $('robot-approval-feedback').textContent = fleetApprovalFeedback || (known && !settings.can_edit ? '当前账号没有审批权限，无法修改此设置。' : '');
   $('refresh-robot').disabled = fleetApprovalSaving;
-  document.querySelectorAll('#robot-list button').forEach(button => { button.disabled = fleetApprovalSaving; });
+}
+
+function setApprovalSaving(saving) {
+  fleetApprovalSaving = saving;
+  for (const button of fleetButtons.values()) button.disabled = saving;
 }
 
 $('robot-approval-toggle').onclick = async () => {
-  const detail = fleetView?.detail;
+  const detail = selectedFleetDetail();
   const settings = detail?.approval_settings;
-  if (page !== 'robots' || !fleetApprovalLoaded || !settings?.can_edit || fleetLoading || fleetApprovalSaving) return;
+  if (page !== 'robots' || fleetError || !settings?.can_edit || settings.version < fleetApprovalMinVersion || fleetApprovalSaving) return;
   const epoch = identityEpoch;
   const bindingId = detail.robot.binding_id;
-  fleetApprovalSaving = true;
+  setApprovalSaving(true);
   fleetApprovalFeedback = '';
   renderRobotApproval();
   try {
@@ -676,37 +683,66 @@ $('robot-approval-toggle').onclick = async () => {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({enabled: !settings.enabled, expected_version: settings.version})
     });
-    if (epoch !== identityEpoch || fleetView?.selected !== bindingId) return;
-    fleetView.detail.approval_settings = updated;
-    fleetApprovalLoaded = true;
+    if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+    fleetApprovalMinVersion = updated.version;
     fleetApprovalFeedback = '已保存，当前机器人免审批执行' + (updated.enabled ? '已开启。' : '已关闭。');
   } catch (error) {
-    if (epoch !== identityEpoch || fleetView?.selected !== bindingId) return;
-    fleetApprovalLoaded = false;
+    if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+    if (error.status === 409) fleetApprovalMinVersion = settings.version + 1;
     fleetApprovalFeedback = error.status === 409 ? '设置已被其他页面修改，请刷新资料后再操作。' :
       error.status === 403 ? '没有修改此机器人审批设置的权限。请刷新资料。' : '保存结果尚未确认，请刷新资料核对。' + error.message;
   } finally {
     if (epoch === identityEpoch) {
-      fleetApprovalSaving = false;
+      setApprovalSaving(false);
       renderRobotApproval();
     }
   }
 };
 
-function renderFleet(current, status) {
-  const robots = fleetView?.robots || [];
-  $('robot-list').replaceChildren(...robots.map(robot => {
-    const label = robot.wire_robot_id + ' · ' + robot.binding_id + ' · ' + robotState(robot);
-    const button = node('button', label + (current ? '' : '（历史）'), 'quiet');
-    button.dataset.bindingId = robot.binding_id;
-    button.setAttribute('aria-pressed', String(robot.binding_id === fleetView.selected));
-    button.onclick = () => loadRobot(robot.binding_id);
-    return button;
-  }));
-  $('robot-fields').replaceChildren();
+function selectedFleetDetail() {
   const detail = fleetView?.detail;
+  return detail?.robot.binding_id === fleetSelection ? detail : null;
+}
+
+function renderFleetRows(ids) {
+  const list = $('robot-list');
+  for (const id of ids) {
+    const robot = fleetView?.robots.get(id);
+    let button = fleetButtons.get(id);
+    if (!robot) {
+      button?.remove();
+      fleetButtons.delete(id);
+      continue;
+    }
+    if (!button) {
+      button = node('button', '', 'quiet');
+      button.dataset.bindingId = id;
+      button.onclick = () => selectFleetRobot(id);
+      const after = Array.from(list.children).find(row => row.dataset.bindingId > id);
+      list.insertBefore(button, after || null);
+      fleetButtons.set(id, button);
+    }
+    const label = robot.wire_robot_id + ' · ' + id + ' · ' + robotLiveLabel(robot) + (fleetError ? '（历史）' : '');
+    if (button.textContent !== label) button.textContent = label;
+    button.disabled = fleetApprovalSaving;
+    button.setAttribute('aria-pressed', String(id === fleetSelection));
+  }
+}
+
+function renderFleet(ids = new Set([...fleetButtons.keys(), ...(fleetView?.robots.keys() || [])]), detailChanged = true) {
+  renderFleetRows(ids);
+  if (!detailChanged) return;
+  const detail = selectedFleetDetail();
+  const s = detail?.snapshot;
+  const current = !fleetError;
+  // Ignore report timestamps when the values displayed on screen have not changed.
+  const key = JSON.stringify([page, fleetSelection, fleetError, !!fleetView, detail?.robot, s?.readiness,
+    s?.skills, s?.allowed_actions, s?.brain_skills, s?.waypoints, s?.environment_labels, s?.capability_labels,
+    detail?.capability, detail?.environment, detail?.approval_settings, detail?.availability, detail?.workflows]);
+  if (key === fleetDetailKey) return;
+  fleetDetailKey = key;
+  $('robot-fields').replaceChildren();
   if (detail) {
-    const s = detail.snapshot;
     const readiness = current ? s?.readiness || {} : {};
     const unknown = current && detail.robot.connected && s ? '等待有效上报' : '尚未确认';
     const ready = value => value === true ? '已就绪' : value === false ? '未就绪' : unknown;
@@ -726,69 +762,110 @@ function renderFleet(current, status) {
     for (const [label, value] of fields) $('robot-fields').append(node('dt', label), node('dd', value));
   }
   workflows.render(page === 'robots' ? detail : null, current);
-  $('robot-status').textContent = status;
+  if (fleetError) $('robot-status').textContent = fleetError;
+  else if (detail) $('robot-status').textContent = '本次读取：' + robotState(detail.robot);
+  else if (fleetSelection) $('robot-status').textContent = '正在读取 ' + fleetSelection + ' 的资料。';
+  else $('robot-status').textContent = fleetView ? '当前客户尚未登记机器人。' : '正在读取舰队资料。';
   renderRobotApproval();
 }
 
-function sameRobotRead(listed, detail) {
-  if (!listed) return false;
-  const fields = ['binding_id', 'wire_robot_id', 'enabled', 'connected', 'isolation_reason', 'generation'];
-  return fields.every(key => listed[key] === detail[key]) &&
-    JSON.stringify([...listed.issues].sort()) === JSON.stringify([...detail.issues].sort());
+function stopFleetStream() {
+  const previous = fleetStream;
+  fleetStream = null;
+  previous?.abort();
+  clearTimeout(fleetReconnect);
+  fleetReconnect = null;
 }
 
-async function loadRobotDetails(bindingId) {
-  const url = '/robots/' + encodeURIComponent(bindingId);
-  if (page !== 'robots') return api(url);
-  const [detail, extra, availability] = await Promise.all([api(url), api(url + '/workflows')
-    .then(workflows => ({workflows}), error => ({workflowError:'工作流未能读取。' + error.message})),
-    api(url + '/workflow-availability').catch(error => ({available:false, reason:'占用状态未更新。' + error.message}))]);
-  return {...detail, ...extra, availability};
+function robotLiveLabel(robot) {
+  const labels = [robotState(robot)];
+  if (robot.connected) labels.push(robot.busy === true ? '机器人忙碌' : robot.busy === false ? '机器人空闲' : '忙闲未知');
+  if (robot.occupied) labels.push('平台已占用');
+  return labels.join(' · ');
 }
 
-async function loadRobot(bindingId) {
-  if (!credential || fleetApprovalSaving) return;
-  const detailOnly = typeof bindingId === 'string';
-  if (detailOnly) fleetSelection = bindingId;
-  const request = ++fleetRequest;
-  fleetLoading = true;
-  fleetApprovalLoaded = false;
+function selectFleetRobot(bindingId) {
+  if (bindingId === fleetSelection || fleetApprovalSaving) return;
+  const previous = fleetSelection;
+  fleetSelection = bindingId;
+  fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
-  clearTimeout(fleetExpiry);
-  const historical = '显示上次资料（历史），当前就绪状态尚未确认。';
-  renderFleet(false, '正在读取机器人资料。' + historical);
+  renderFleet([previous, bindingId]);
+  watchFleet();
+}
+
+async function watchFleet() {
+  if (!credential || !['home', 'robots'].includes(page)) return;
+  stopFleetStream();
+  const control = new AbortController();
+  fleetStream = control;
+  // The server sends an update on field expiry and a heartbeat at least every 15 seconds.
+  let silence;
+  function expectTraffic() {
+    clearTimeout(silence);
+    silence = setTimeout(() => control.abort(), 35000);
+  }
+  let unavailable = false;
   try {
-    let robots = detailOnly ? fleetView?.robots || [] : await api('/robots');
-    if (request !== fleetRequest) return;
-    const selected = robots.some(robot => robot.binding_id === fleetSelection) ? fleetSelection : robots[0]?.binding_id || null;
-    const detail = selected ? await loadRobotDetails(selected) : null;
-    if (request !== fleetRequest) return;
-    if (detail && detail.robot.binding_id !== selected) throw new Error('返回的机器人编号不一致，请重新读取。');
-    if (detail && !detailOnly && !sameRobotRead(robots.find(robot => robot.binding_id === selected), detail.robot)) {
-      throw new Error('列表与详情状态不一致，请重新读取。');
+    expectTraffic();
+    const query = fleetSelection ? '?selected=' + encodeURIComponent(fleetSelection) : '';
+    const response = await fetch(base + '/fleet/stream' + query, {
+      signal:control.signal, headers:{Authorization:'Bearer ' + credential, 'X-Fleet-Updates':'per-robot'}, cache:'no-store'
+    });
+    if (fleetStream !== control) return;
+    if (response.status === 401) {resetIdentity(); return;}
+    unavailable = response.status === 404;
+    if (!response.ok) throw new Error('舰队连接失败');
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = '';
+    while (!control.signal.aborted) {
+      const {value, done} = await reader.read();
+      if (fleetStream !== control || control.signal.aborted || done) break;
+      expectTraffic();
+      pending += value;
+      let end;
+      while ((end = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line);
+        const full = Array.isArray(frame.robots);
+        const dirty = new Set(full ? fleetButtons.keys() : []);
+        if (full) fleetView = {robots:new Map(), detail:null};
+        if (!fleetView) throw new Error('缺少舰队初始资料');
+        for (const robot of (full ? frame.robots : frame.updates || [])) {
+          fleetView.robots.set(robot.binding_id, robot);
+          dirty.add(robot.binding_id);
+        }
+        for (const id of frame.removed || []) {
+          fleetView.robots.delete(id);
+          dirty.add(id);
+        }
+        const hasDetail = Object.hasOwn(frame, 'detail');
+        if (hasDetail) {
+          const selected = frame.detail?.robot.binding_id || null;
+          if (selected !== fleetSelection) {
+            dirty.add(fleetSelection);
+            dirty.add(selected);
+            fleetApprovalMinVersion = 0;
+            fleetApprovalFeedback = '';
+          }
+          fleetSelection = selected;
+          fleetView.detail = frame.detail;
+        }
+        fleetError = '';
+        renderFleet(dirty, hasDetail);
+      }
     }
-    if (detailOnly && detail) robots = robots.map(robot => robot.binding_id === selected ? detail.robot : robot);
-    // Publish only after every required read succeeds and belongs to this request/customer.
-    fleetSelection = selected;
-    fleetView = {robots, detail, selected};
-    fleetApprovalLoaded = !!detail?.approval_settings;
-    if (detail && !fleetApprovalLoaded) fleetApprovalFeedback = '当前服务尚未提供免审批设置，请更新并重启开发服务。';
-    const deadline = detail?.snapshot?.valid_until;
-    const current = !deadline || Date.parse(deadline) > Date.now();
-    const expired = '上次资料已过期。' + historical + '请刷新资料。';
-    renderFleet(current, !selected ? '当前客户尚未登记机器人。' : current ?
-      '本次读取：' + new Date().toLocaleTimeString() + ' · ' + robotState(detail.robot) : expired);
-    if (deadline && current) {
-      fleetExpiry = setTimeout(() => {
-        if (request === fleetRequest) renderFleet(false, expired);
-      }, Math.max(0, Date.parse(deadline) - Date.now()));
-    }
-  } catch (error) {
-    if (request === fleetRequest) renderFleet(false, '资料未更新。' + historical + error.message);
+  } catch {
+    // The active stream reports failure below; intentional replacements have a new owner.
   } finally {
-    if (request === fleetRequest) {
-      fleetLoading = false;
-      renderRobotApproval();
+    clearTimeout(silence);
+    if (fleetStream === control) {
+      stopFleetStream();
+      fleetError = unavailable ? '当前服务未提供舰队实时更新。' : '舰队实时连接中断，正在重新连接。';
+      renderFleet();
+      if (!unavailable) fleetReconnect = setTimeout(watchFleet, 1500);
     }
   }
 }
@@ -817,7 +894,17 @@ function navigate() {
   conversation(page === 'chat', false);
   updateControls();
   if (page === 'home' && credential) board.load();
-  if (page === 'robots' || page === 'home') loadRobot();
+  if (page === 'robots' || page === 'home') {
+    if (credential) {
+      renderFleet();
+      if (!fleetStream && !fleetReconnect) watchFleet();
+    }
+  } else {
+    stopFleetStream();
+    fleetView = null;
+    fleetError = '';
+    fleetDetailKey = null;
+  }
   if (page === 'tasks') {
     historyRequest++;
     taskHistory.enter();
@@ -1388,7 +1475,7 @@ $('goal').oninput = updateControls;
 $('refresh-task').onclick = refreshCurrentTask;
 $('compose').onclick = newTask;
 $('collapse').onclick = () => conversation(false);
-$('refresh-robot').onclick = loadRobot;
+$('refresh-robot').onclick = watchFleet;
 $('lookup').oninput = () => {
   lookupRequest++;
   $('lookup-note').textContent = '';
@@ -1519,7 +1606,6 @@ setInterval(() => {
   if (credential && !document.hidden) {
     if (page === 'home') board.load(true);
     if (submission?.unconfirmed) lookupSubmission();
-    if ((page === 'home' || page === 'robots') && !fleetLoading) loadRobot();
   }
 }, 4000);
 // Only New Task creates a conversation. Navigation never creates a turn.

@@ -73,7 +73,8 @@ class RobotSession:
 
 
 class Dlv0Robot:
-    def __init__(self, *, service, write_gate, max_frame_bytes):
+    def __init__(self, *, service, write_gate, max_frame_bytes, fleet_updates=None):
+        self.fleet_updates = fleet_updates
         self.service = service
         self.write_gate = write_gate
         self.max_frame_bytes = max_frame_bytes
@@ -81,6 +82,10 @@ class Dlv0Robot:
         self.write_locks = {}
         self.cleanup_jobs = set()
         self.disconnecting = {}
+
+    def _notify_fleet(self, customer_id, binding_id):
+        if self.fleet_updates is not None:
+            self.fleet_updates.notify(customer_id, binding_id)
 
     def _write_lock(self, customer_id, binding_id):
         # Registration/replacement, writes and unregister share one lock per robot.
@@ -133,7 +138,8 @@ class Dlv0Robot:
             generation = await self.service.on_robot_connected(binding, frame)
             session = RobotSession(dict(binding), generation, send)
             record_observations(session.observations, generation, {**frame, "connected": True}, received_at)
-            self.sessions[binding["customer_id"], binding["binding_id"]] = session
+            self.sessions[key] = session
+            self._notify_fleet(*key)
             return session
 
     async def handle(self, session, frame):
@@ -169,6 +175,7 @@ class Dlv0Robot:
             await self.service.on_robot_observation(session.binding, session.generation, frame)
             if self.sessions.get(key) is session:
                 record_observations(session.observations, session.generation, frame, received_at)
+                self._notify_fleet(*key)
 
     async def _flush_results(self, session):
         while session.pending_results:
@@ -215,6 +222,7 @@ class Dlv0Robot:
             key = (session.binding["customer_id"], session.binding["binding_id"])
             if self.sessions.get(key) is session:
                 del self.sessions[key]
+                self._notify_fleet(*key)
                 self.disconnecting[key] = session
                 try:
                     await self._finish_disconnect(key, session)
