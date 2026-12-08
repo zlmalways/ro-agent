@@ -126,11 +126,9 @@ async def test_invalid_wire_report_only_closes_bad_robot(configuration, postgres
                     )
                 )
                 await b.recv()
-                before = json.loads(
-                    await postgres_store.pool.fetchval(
-                        "SELECT observations FROM ra_robot_bindings WHERE binding_id='binding-b'"
-                    )
-                )
+                session = app.state.robot.sessions["test-customer", "binding-b"]
+                before = dict(session.observations["nav_server_ready"])
+                assert before["value"] is True
             await b.send(
                 json.dumps(
                     {"type": kind, "robot_id": "robot-b", "brain_skills": 7, "nav_server_ready": False}
@@ -146,7 +144,8 @@ async def test_invalid_wire_report_only_closes_bad_robot(configuration, postgres
             if kind == "hello":
                 assert stored["connection_generation"] == generation
             else:
-                assert json.loads(stored["observations"])["nav_server_ready"] == before["nav_server_ready"]
+                assert session.observations["nav_server_ready"] == before
+            assert json.loads(stored["observations"]) == {}
             assert (await web.get("/api/robot-agent/robots/test-binding")).json()["robot"]["connected"]
             submitted = await web.post(
                 "/api/robot-agent/tasks", json={"text": "去研发桌一"}, headers={"Idempotency-Key": "A-only"}

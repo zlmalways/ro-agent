@@ -123,7 +123,7 @@ class Dlv0Robot:
             pending = self.disconnecting.get(key)
             if pending is not None:
                 await self._finish_disconnect(key, pending)
-            generation = await self.service.on_robot_connected(binding, frame, received_at=received_at)
+            generation = await self.service.on_robot_connected(binding, frame)
             session = RobotSession(dict(binding), generation, send)
             record_observations(session.observations, generation, {**frame, "connected": True}, received_at)
             self.sessions[binding["customer_id"], binding["binding_id"]] = session
@@ -159,7 +159,7 @@ class Dlv0Robot:
             if frame["type"] == "hello" and frame["robot_id"] != session.binding["wire_robot_id"]:
                 raise PermissionError("robot_id mismatch")
             received_at = datetime.now(timezone.utc)
-            await self.service.on_robot_observation(session.binding, session.generation, frame, received_at=received_at)
+            await self.service.on_robot_observation(session.binding, session.generation, frame)
             if self.sessions.get(key) is session:
                 record_observations(session.observations, session.generation, frame, received_at)
 

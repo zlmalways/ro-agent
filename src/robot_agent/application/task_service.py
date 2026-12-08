@@ -1396,7 +1396,7 @@ class TaskService:
             return await self.get(context, current.conversation_id or current.task_id)
         return await self.get(context, current.conversation_id or current.task_id)
 
-    async def on_robot_connected(self, binding, frame, *, received_at=None):
+    async def on_robot_connected(self, binding, frame):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or not stored["enabled"] or stored["wire_robot_id"] != frame["robot_id"]:
@@ -1407,7 +1407,7 @@ class TaskService:
             for task in tasks:
                 await self._abandon_task(tx, task, "COMMAND_CONNECTION_LOST")
             tasks = await tx.tasks_for_binding(binding)
-            generation = await tx.activate_binding(stored, frame, received_at=received_at)
+            generation = await tx.activate_binding(stored)
             await self._observe_busy(tx, stored, generation, frame, tasks)
         await self._cancel_invalid_planning()
         return generation
@@ -1428,13 +1428,14 @@ class TaskService:
                     await self._persist(tx, ChangeSet(changed))
                     await tx.append_event(task.task_id, TaskEvent("binding_isolated", {"reason_code": "UNTRACKED_EXECUTION"}))
 
-    async def on_robot_observation(self, binding, generation, frame, *, received_at=None):
+    async def on_robot_observation(self, binding, generation, frame):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or stored["connection_generation"] != generation:
                 return
+            if stored["enabled"] and not (frame.get("busy") is True or frame.get("busy_cmd_id")):
+                return
             tasks = await tx.tasks_for_binding(binding)
-            await tx.update_observations(stored, generation, frame, received_at=received_at)
             if not stored["enabled"]:
                 for task in tasks:
                     await self._abandon_task(tx, task, "ROBOT_DISABLED")
@@ -1451,7 +1452,6 @@ class TaskService:
                     task = execution
                 await self._abandon_task(
                     tx, task, "COMMAND_CONNECTION_LOST" if stored["enabled"] else "ROBOT_DISABLED")
-            await tx.update_observations(binding, generation, {"connected": False})
         await self._cancel_invalid_planning()
 
     async def _abandon_disabled_tasks(self):

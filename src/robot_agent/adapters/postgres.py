@@ -16,7 +16,6 @@ from robot_agent.domain.models import (
     Command, ConflictError, ContextSnapshot, NotFoundError, Plan, PlanStep, RobotAllocation, Task,
 )
 from robot_agent.domain.errors import make_error
-from robot_agent.domain.robot_report import record_observations
 from robot_agent.application.fleet_updates import CustomerUpdates
 
 
@@ -950,32 +949,14 @@ class SystemTaskTransaction(TaskTransaction):
             WHERE h.customer_id=$1 AND h.binding_id=$2 AND h.kind=$3""", customer_id, binding_id, kind)
         return {"revision": row["revision"], "entries": json.loads(row["payload"])} if row else None
 
-    async def activate_binding(self, binding, frame, *, received_at=None):
-        generation = binding["connection_generation"] + 1
-        observations = {}
-        record_observations(observations, generation, {**frame, "connected": True}, received_at or datetime.now(timezone.utc))
-        await self.connection.execute("""UPDATE ra_robot_bindings SET connection_generation=$1,observations=$2::jsonb,
-            version=version+1 WHERE customer_id=$3 AND binding_id=$4 AND version=$5""", generation, _json(observations),
+    async def activate_binding(self, binding):
+        generation = await self.connection.fetchval("""
+            UPDATE ra_robot_bindings SET connection_generation=connection_generation+1, version=version+1
+            WHERE customer_id=$1 AND binding_id=$2 AND version=$3 RETURNING connection_generation""",
             binding["customer_id"], binding["binding_id"], binding["version"])
+        if generation is None:
+            raise ConflictError("robot binding changed during connection")
         return generation
-
-    async def update_observations(self, binding, generation, frame, *, received_at=None):
-        raw = await self.connection.fetchval(
-            "SELECT observations FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2 AND connection_generation=$3",
-            binding["customer_id"], binding["binding_id"], generation)
-        if raw is None:
-            return
-        observations = json.loads(raw)
-        record_observations(observations, generation, frame, received_at or datetime.now(timezone.utc))
-        # Readiness/telemetry is live evidence, not a change to the execution
-        # context.  ``version`` is used by planning/dispatch revalidation and
-        # must only move when capabilities, policy, resources, or connection
-        # generation change.  Advancing it for every heartbeat made a normal
-        # readiness frame race the dispatch check and produce a false
-        # REVALIDATION_REQUIRED block.
-        await self.connection.execute("""UPDATE ra_robot_bindings SET observations=$1::jsonb
-            WHERE customer_id=$2 AND binding_id=$3 AND connection_generation=$4""", _json(observations),
-            binding["customer_id"], binding["binding_id"], generation)
 
     async def isolate_binding(self, binding, reason, evidence_id):
         await self.connection.execute("""UPDATE ra_robot_bindings SET isolation_reason=$1,

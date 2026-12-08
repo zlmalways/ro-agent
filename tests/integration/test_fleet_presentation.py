@@ -1,5 +1,6 @@
 # ruff: noqa: F811 -- imported pytest fixture
 from dataclasses import replace
+import json
 from unittest.mock import AsyncMock
 import pytest
 from robot_agent.domain.models import DependencyUnavailable, PlanError
@@ -29,17 +30,14 @@ async def test_bad_new_report_never_overwrites_or_refreshes_good_data(fleet, pos
     _, robot, resources, _, sessions, _, connect = fleet
     await connect("A")
     await connect("B")
-    before = await postgres_store.pool.fetchval(
-        "SELECT observations FROM ra_robot_bindings WHERE binding_id='binding-b'"
-    )
+    generation = sessions["B"].generation
+    before = robot.reported_state(USER.customer_id, "binding-b", generation)
+    assert before["nav_server_ready"]["value"] is True
     with pytest.raises(PlanError):
         await robot.handle(sessions["B"], {"type": "readiness", "brain_skills": 7, "nav_server_ready": True})
-    assert (
-        await postgres_store.pool.fetchval(
-            "SELECT observations FROM ra_robot_bindings WHERE binding_id='binding-b'"
-        )
-        == before
-    )
+    assert robot.reported_state(USER.customer_id, "binding-b", generation) == before
+    assert json.loads(await postgres_store.pool.fetchval(
+        "SELECT observations FROM ra_robot_bindings WHERE binding_id='binding-b'")) == {}
     assert (await resources.snapshot(USER, "test-binding")).brain_skills
 
 
@@ -53,14 +51,15 @@ async def test_bad_new_report_never_overwrites_or_refreshes_good_data(fleet, pos
     ],
 )
 async def test_corrupt_database_copy_does_not_change_live_state(fleet, postgres_store, path, value):
-    service, _, resources, _, _, frames, connect = fleet
+    _, robot, resources, _, sessions, _, connect = fleet
     await connect("A")
     await connect("B")
-    await postgres_store.pool.execute(
-        "UPDATE ra_robot_bindings SET observations=jsonb_set(observations,$1::text[],$2::jsonb) WHERE binding_id='binding-b'",
-        path.strip("{}").split(","),
-        value,
-    )
+    original = robot.reported_state(USER.customer_id, "binding-b", sessions["B"].generation)
+    keys = path.strip("{}").split(",")
+    legacy = await postgres_store.pool.fetchval(
+        "UPDATE ra_robot_bindings SET observations=jsonb_set($1::jsonb,$2::text[],$3::jsonb) "
+        "WHERE binding_id='binding-b' RETURNING observations", json.dumps(original), keys, value)
+    assert json.loads(legacy)[keys[0]][keys[1]] == json.loads(value)
     details = await resources.online_robot_details(USER)
     assert {snap.robot_binding_id for snap in details} == {"test-binding", "binding-b"}
     assert (await resources.robot_detail(USER, "binding-b")).robot.issues == ()

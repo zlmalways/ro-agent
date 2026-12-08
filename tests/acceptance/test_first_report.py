@@ -57,7 +57,8 @@ async def test_hello_only_formal_http_ws_database_desktop_mobile_and_plan(
             raw = await postgres_store.pool.fetchval(
                 "SELECT observations FROM ra_robot_bindings WHERE binding_id='test-binding'"
             )
-            observations = json.loads(raw)
+            assert json.loads(raw) == {}
+            observations = detail["last_report"]
             fields = ["map", "waypoint_names", "waypoints", "preload", "busy", "nav_server_ready", "skills"]
             assert len({observations[field]["received_at"] for field in fields}) == 1
             assert len({observations[field]["connection_generation"] for field in fields}) == 1

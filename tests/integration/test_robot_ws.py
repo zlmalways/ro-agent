@@ -214,9 +214,10 @@ async def test_unrelated_telemetry_does_not_refresh_readiness(ws_robot, postgres
     _, robot = ws_robot
     session, _ = await connect_session(robot)
     await robot.handle(session, {"type": "readiness", "nav_server_ready": True})
-    before = json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings"))
+    before = dict(session.observations)
     await robot.handle(session, {"type": "telemetry", "battery": 80})
-    after = json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings"))
+    after = session.observations
+    assert json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings")) == {}
     assert after["nav_server_ready"] == before["nav_server_ready"]
     assert after["battery"]["value"] == 80
 

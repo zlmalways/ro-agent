@@ -37,7 +37,8 @@ async def test_one_message_has_one_timestamp_and_first_report_can_plan(fleet,pos
             frames['A'].append(value)
         session=await robot.register(bindings['A'],frame,send)
         generation=session.generation
-    observations=json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings WHERE binding_id='test-binding'"))
+    observations=robot.reported_state(USER.customer_id, 'test-binding', generation)
+    assert json.loads(await postgres_store.pool.fetchval("SELECT observations FROM ra_robot_bindings WHERE binding_id='test-binding'")) == {}
     fields=['map','waypoint_names','waypoints','preload','busy','nav_server_ready','skills']
     assert len({observations[key]['received_at'] for key in fields})==1
     assert all(observations[key]['connection_generation']==generation for key in fields)

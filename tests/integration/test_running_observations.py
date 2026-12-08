@@ -36,8 +36,8 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
     field = 'busy' if kind == 'readiness' else 'location'
     await robot.handle(sessions['A'], frame)
     before = await service.get(USER, task.task_id)
-    old_version = await postgres_store.pool.fetchval(
-        "SELECT version FROM ra_robot_bindings WHERE binding_id='test-binding'")
+    old_version = await postgres_store.pool.fetchrow(
+        "SELECT version,xmin::text FROM ra_robot_bindings WHERE binding_id='test-binding'")
     read = resources.snapshot
     async def report_between_snapshot_and_validation(*args, **kwargs):
         snapshot = await read(*args, **kwargs)
@@ -53,9 +53,10 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
             assert await service.get(USER, task.task_id) == before
             assert len(frames['A']) == 1
     row = await postgres_store.pool.fetchrow(
-        "SELECT version,observations FROM ra_robot_bindings WHERE binding_id='test-binding'")
-    observations = json.loads(row['observations'])
-    assert row['version'] > old_version
+        "SELECT version,xmin::text,observations FROM ra_robot_bindings WHERE binding_id='test-binding'")
+    assert json.loads(row['observations']) == {}
+    observations = sessions['A'].observations
+    assert (row['version'], row['xmin']) == tuple(old_version)
     assert observations[field]['value'] == frame[field]
     assert observations[field]['connection_generation'] == sessions['A'].generation
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=first['cmd_id'], state='succeeded'))
@@ -119,9 +120,12 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
         await robot.handle(sessions['A'], dict(type='hello', robot_id='test-robot', busy_cmd_id='unknown-command'))
     await service.dispatch_next('test-deployment')
     result = await service.get(USER, task.task_id)
-    expected = {'cancel': ('CANCELLED', ''), 'disconnect': ('BLOCKED', 'RESULT_UNKNOWN'),
+    expected = {'cancel': ('CANCELLED', ''), 'disconnect': ('CANCELLED', 'COMMAND_CONNECTION_LOST'),
                 'disabled': ('CANCELLED', 'ROBOT_DISABLED'), 'unknown_command': ('BLOCKED', 'UNTRACKED_EXECUTION')}
     assert (result.state, result.reason_code) == expected[fault]
+    if fault == 'disconnect':
+        assert result.result_summary[0]['outcome'] == 'RESULT_UNKNOWN'
+        assert result.allocation_robot_binding_id is None
     assert len([frame for frame in frames['A'] if frame['type'] == 'command']) == 1
 
 
