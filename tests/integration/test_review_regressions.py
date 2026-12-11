@@ -77,7 +77,7 @@ async def test_independent_approver_can_read_and_approve_only_same_customer(pers
         path = f"/api/robot-agent/tasks/{view.task_id}"
         assert (await client.get(path, headers={"Authorization": "Bearer test-stranger-token"})).status_code == 404
         assert (await client.get(path, headers={"Authorization": "Bearer test-approver-token"})).status_code == 200
-        result = await client.post(path + "/decisions", json={"plan_id": view.plan_id, "decision": "approve", "expected_version": view.version},
+        result = await client.post(path + "/decisions", json={"expected_turn_id": view.turn_id, "plan_id": view.plan_id, "decision": "approve", "expected_version": view.version},
                                    headers={"Authorization": "Bearer test-approver-token", "Idempotency-Key": "approve"})
         assert result.status_code == 202
         assert result.json()["state"] == "READY"
@@ -98,7 +98,8 @@ async def test_prepared_approval_resumes_same_command_once(persisted_service, po
     current = await service.get(USER, view.task_id)
     command_id = current.result_summary[0]["command_id"]
     assert current.result_summary[0]["dispatch_state"] == "PREPARED"
-    await service.decide(USER, view.task_id, current.version, "approve", "approval-key")
+    await service.decide(USER, view.task_id, current.version, "approve", "approval-key",
+        expected_turn_id=current.turn_id, plan_id=current.plan_id)
     await service.dispatch_next("test-deployment")
     assert len(robot.sent) == 1
     assert robot.sent[0].command_id == command_id
@@ -145,7 +146,8 @@ async def test_latest_approval_revocation_invalidates_physical_write(persisted_s
     robot, session, frames = await connected_formal_service(service, postgres_store)
     service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, USER, INPUT, "key")
-    await service.decide(USER, view.task_id, view.version, "approve", "approve")
+    await service.decide(USER, view.task_id, view.version, "approve", "approve",
+        expected_turn_id=view.turn_id, plan_id=view.plan_id)
     original_send = robot.send
 
     async def revoke_before_send(command):

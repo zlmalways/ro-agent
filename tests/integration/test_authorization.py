@@ -27,7 +27,8 @@ async def test_current_deny_overrides_approval(persisted_service):
     context = TrustedContext("test-customer", "user", "test-user")
     service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
-    approved = await service.decide(context, view.task_id, view.version, "approve", "decision-key")
+    approved = await service.decide(context, view.task_id, view.version, "approve", "decision-key",
+        expected_turn_id=view.turn_id, plan_id=view.plan_id)
     service.policy.result = "deny"
     await service.dispatch_next("test-deployment")
     assert robot.sent == []
@@ -39,7 +40,8 @@ async def test_revoked_approval_prevents_dispatch(persisted_service, postgres_st
     context = TrustedContext("test-customer", "user", "test-user")
     service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
-    await service.decide(context, view.task_id, view.version, "approve", "decision-key")
+    await service.decide(context, view.task_id, view.version, "approve", "decision-key",
+        expected_turn_id=view.turn_id, plan_id=view.plan_id)
     await postgres_store.pool.execute("UPDATE ra_decisions SET revoked_at=$1 WHERE kind='approval'", datetime.now(timezone.utc))
     await service.dispatch_next("test-deployment")
     assert robot.sent == []
@@ -71,6 +73,7 @@ async def test_approval_cannot_clear_unknown_result(persisted_service):
     await service.on_robot_disconnected({"customer_id": context.customer_id, "binding_id": "test-binding"}, 1)
     blocked = await service.get(context, view.task_id)
     with pytest.raises(ConflictError):
-        await service.decide(context, view.task_id, blocked.version, "approve", "decision-key")
+        await service.decide(context, view.task_id, blocked.version, "approve", "decision-key",
+            expected_turn_id=blocked.turn_id, plan_id=blocked.plan_id)
     assert (await service.get(context, view.task_id)).reason_code == "RESULT_UNKNOWN"
     assert len(robot.sent) == 1

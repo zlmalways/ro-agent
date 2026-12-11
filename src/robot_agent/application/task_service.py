@@ -1312,28 +1312,37 @@ class TaskService:
                     "revoked_at": None}
         return Decision(str(uuid4()), "approval", "approve", self.policy.version, detail=evidence)
 
-    async def decide(self, context, task_id, expected_version, decision, request_key, *, plan_id=None):
+    async def decide(self, context, conversation_id, expected_version, decision, request_key, *,
+                     expected_turn_id, plan_id):
         if decision not in {"approve", "reject"}:
             raise PlanError("invalid approval decision")
-        digest = sha256(json.dumps([task_id, expected_version, decision]).encode()).hexdigest()
-        async with self.store.system_unit_of_work() as tx:
+        digest = sha256(json.dumps([conversation_id, expected_version, decision]).encode()).hexdigest()
+
+        async def decision_target(tx, *, for_update=False):
+            """Read the displayed turn and decide whether this is a replay of its saved request."""
             existing = await tx.get_request(context.customer_id, context.actor_id, request_key, "decide")
+            task = await tx.load_task(expected_turn_id, for_update=for_update)
+            if task.customer_id != context.customer_id or (task.conversation_id or task.task_id) != conversation_id:
+                raise NotFoundError("object not found")
+            if not await self.policy.can_approve(context, task):
+                raise PermissionError("APPROVAL_DENIED")
+            if existing and existing != (digest, expected_turn_id):
+                raise ConflictError("request key content conflict")
+            if task.plan is None or task.plan.plan_id != plan_id:
+                raise ConflictError("plan version changed")
             if existing:
-                if existing[0] != digest:
-                    raise ConflictError("request key content conflict")
-                return await self.view_in_transaction(tx, await tx.load_task(existing[1]), context=context)
-            task = await tx.conversation_task(task_id)
-            approvals = await tx.approvals(task) if task.plan else []
-        if task.customer_id != context.customer_id:
-            raise NotFoundError("object not found")
-        if not await self.policy.can_approve(context, task):
-            raise PermissionError("APPROVAL_DENIED")
-        if plan_id is not None and (task.plan is None or task.plan.plan_id != plan_id):
-            raise ConflictError("plan version changed")
-        if task.version != expected_version:
-            raise ConflictError("task version changed")
-        if task.plan is None or not conversation_interaction(task)["can_decide"]:
-            raise ConflictError("task does not await approval")
+                return task, True
+            if task.version != expected_version:
+                raise ConflictError("task version changed")
+            if not conversation_interaction(task)["can_decide"]:
+                raise ConflictError("task does not await approval")
+            return task, False
+
+        async with self.store.system_unit_of_work() as tx:
+            task, replay = await decision_target(tx)
+            if replay:
+                return await self.view_in_transaction(tx, task, context=context)
+            approvals = await tx.approvals(task) if decision == "approve" else []
         records, failure = (), None
         try:
             if decision == "approve":
@@ -1349,14 +1358,9 @@ class TaskService:
             failure = exc
             state, reason = "BLOCKED", error_code(exc, "PLAN_INVALID" if isinstance(exc, PlanError) else "INTERNAL_ERROR")
         async with self.store.system_unit_of_work() as tx:
-            existing = await tx.get_request(context.customer_id, context.actor_id, request_key, "decide")
-            if existing:
-                if existing[0] != digest:
-                    raise ConflictError("request key content conflict")
-                return await self.view_in_transaction(tx, await tx.load_task(existing[1]), context=context)
-            current = await tx.conversation_task(task_id, for_update=True)
-            if current.version != expected_version:
-                raise ConflictError("task version changed")
+            current, replay = await decision_target(tx, for_update=True)
+            if replay:
+                return await self.view_in_transaction(tx, current, context=context)
             changed = replace(current, state=state, reason_code=reason, version=current.version + 1)
             if failure is not None:
                 changed = stop_task(changed, failure, phase="approval", fallback=reason)
@@ -1374,8 +1378,7 @@ class TaskService:
             await tx.append_event(current.task_id, TaskEvent("decision", {"decision": decision, "state": state}))
         if changed.state == "READY":
             await self.schedule_pending(self.store.deployment_id, task_id=current.task_id)
-            return await self.get(context, current.conversation_id or current.task_id)
-        return await self.get(context, current.conversation_id or current.task_id)
+        return await self.get_turn(context, conversation_id, expected_turn_id)
 
     async def on_robot_connected(self, binding, frame):
         async with self.store.system_unit_of_work() as tx:

@@ -203,7 +203,7 @@ async def test_approved_plan_and_both_steps_remain_on_a_when_b_connects(fleet):
     await connect('A')
     task = await submit_and_plan(service, USER, INPUT, 'approve')
     await connect('B')
-    ready = await service.decide(USER, task.task_id, task.version, 'approve', 'decision', plan_id=task.plan_id)
+    ready = await service.decide(USER, task.task_id, task.version, 'approve', 'decision', expected_turn_id=task.turn_id, plan_id=task.plan_id)
     assert ready.state == 'READY'
     for index in (0, 1):
         await service.dispatch_next('test-deployment')

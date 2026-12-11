@@ -211,9 +211,7 @@ const board = createHomeBoard({
   cancellationMessage,
   stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage,
   approve(task) {
-    // Authorize precisely the plan/version shown on the card.
-    return write('/tasks/' + encodeURIComponent(task.task_id) + '/decisions',
-      {decision: 'approve', plan_id: task.plan_id, expected_version: task.version}, undefined, true);
+    return submitDecision(task, 'approve', true);
   }
 });
 
@@ -1512,12 +1510,13 @@ $('answer-form').onsubmit = event => {
     expected_version: currentTask.version
   });
 };
+function submitDecision(task, decision, fromBoard = false) {
+  return write('/tasks/' + encodeURIComponent(task.task_id) + '/decisions', {
+    decision, expected_turn_id: task.turn_id, plan_id: task.plan_id, expected_version: task.version
+  }, undefined, fromBoard);
+}
 for (const decision of ['approve', 'reject']) {
-  $(decision).onclick = () => write('/tasks/' + currentTask.task_id + '/decisions', {
-    decision,
-    plan_id: currentTask.plan_id,
-    expected_version: currentTask.version
-  });
+  $(decision).onclick = () => submitDecision(currentTask, decision);
 }
 $('cancel').onclick = () => currentTask && stopTask(currentTask);
 $('resume-execution').onclick = () => currentTask && executionControl(currentTask, 'resume');

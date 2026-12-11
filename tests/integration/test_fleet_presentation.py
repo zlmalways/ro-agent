@@ -128,7 +128,7 @@ async def test_task_allocation_plan_and_command_have_distinct_lifetimes(fleet):
     assert view.allocation_robot_binding_id is None
     assert view.plan_robot_binding_id == "test-binding"
     approved = await service.decide(
-        ADMIN, view.task_id, view.version, "approve", "approve", plan_id=view.plan_id
+        ADMIN, view.task_id, view.version, "approve", "approve", expected_turn_id=view.turn_id, plan_id=view.plan_id
     )
     assert approved.state == "READY" and approved.allocation_robot_binding_id is None
     await service.dispatch_next("test-deployment")

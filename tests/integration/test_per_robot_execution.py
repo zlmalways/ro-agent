@@ -122,7 +122,8 @@ async def test_older_fixed_a_plan_does_not_block_b_or_steal_its_allocation(fleet
     assert waiting_a.state == 'WAITING_APPROVAL'
     service.policy.result = 'allow'
     holding_a = await submit_and_plan(service, USER, INPUT, 'active-a')
-    queued = await service.decide(USER, waiting_a.task_id, waiting_a.version, 'approve', 'approve-a')
+    queued = await service.decide(USER, waiting_a.task_id, waiting_a.version, 'approve', 'approve-a',
+        expected_turn_id=waiting_a.turn_id, plan_id=waiting_a.plan_id)
     assert queued.state == 'QUEUED'
     await connect('B')
     b = await submit_and_plan(service, USER, INPUT, 'new-b')

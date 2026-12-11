@@ -59,7 +59,7 @@ async def task_result(client, task_id):
                         and steps[0]["args"] == {"location": "前台"}, "Unexpected real model plan")
                 response = await client.post(f"/api/robot-agent/tasks/{task_id}/decisions",
                     headers={"idempotency-key": str(uuid4())},
-                    json={"plan_id": task["plan_id"], "decision": "approve", "expected_version": task["version"]})
+                    json={"expected_turn_id": task["turn_id"], "plan_id": task["plan_id"], "decision": "approve", "expected_version": task["version"]})
                 response.raise_for_status()
                 approved = True
             elif task["state"] == "SUCCEEDED":

@@ -264,6 +264,7 @@ class AnswerInput(BaseModel):
 
 class DecisionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    expected_turn_id: str
     plan_id: str
     decision: str
     expected_version: int
@@ -291,7 +292,8 @@ async def decide_task(task_id: str, body: DecisionInput, request: Request):
     service = request.app.state.service
     try:
         return asdict(await service.decide(context, task_id, body.expected_version, body.decision,
-                                            request.headers.get("idempotency-key", ""), plan_id=body.plan_id))
+                                            request.headers.get("idempotency-key", ""),
+                                            expected_turn_id=body.expected_turn_id, plan_id=body.plan_id))
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
     except ConflictError as exc:

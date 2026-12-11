@@ -243,7 +243,7 @@ async def test_home_approval_cannot_apply_to_a_changed_plan(dashboard):
     # the original approval card in this browser to verify stale approval rejection.
     planned = await service.get(owner, old.task_id)
     assert planned.state == "WAITING_APPROVAL" and planned.plan_id
-    changed = await service.decide(owner, planned.task_id, planned.version, "reject", "elsewhere", plan_id=planned.plan_id)
+    changed = await service.decide(owner, planned.task_id, planned.version, "reject", "elsewhere", expected_turn_id=planned.turn_id, plan_id=planned.plan_id)
     await card.get_by_role("button", name="批准计划").click()
     await expect(page.locator("#home-feedback")).to_contain_text("核对最新计划")
     assert (await service.get(owner, old.task_id)).version == changed.version

@@ -284,7 +284,7 @@ class Suite:
 
     async def approve(self, task, *, expected=(202,), token=None):
         return await self.request("POST", API + f"/tasks/{task['task_id']}/decisions",
-                                  body={"plan_id": task.get("plan_id") or "missing-plan",
+                                  body={"expected_turn_id": task["turn_id"], "plan_id": task.get("plan_id") or "missing-plan",
                                         "decision": "approve", "expected_version": task["version"]},
                                   key="approve-" + uuid4().hex, token=token, expected=expected)
 
