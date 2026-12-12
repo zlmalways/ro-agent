@@ -91,13 +91,16 @@ async def stream_task_history(request: Request):
 
     async def frames():
         # Subscribe before allowing the browser to read its first or recovery page.
-        with service.store.task_updates.subscribe(context.customer_id) as subscription:
+        feed = service.store.task_updates
+        with feed.subscribe(context.customer_id) as subscription:
             yield '{"type":"ready"}\n'
-            while True:
+            while not feed.closed:
                 try:
                     await asyncio.wait_for(subscription.ready.wait(), 15)
                 except asyncio.TimeoutError:
                     pass
+                if feed.closed:
+                    return
                 try:
                     if await web_context(request) != context:
                         return

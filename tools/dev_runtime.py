@@ -363,7 +363,7 @@ async def run(settings):
         sys.path.insert(0, str(ROOT / "src"))
         app_module = importlib.import_module("robot_agent.app")
         require(Path(app_module.__file__).resolve() == ROOT / "src/robot_agent/app.py", "加载的不是当前项目源码。")
-        from robot_agent.deployment import build_app
+        from robot_agent.deployment import PlatformServer, build_app
         app = build_app(settings["application"], asr_config=settings["asr_config"])
         announce(f"[4/5] 启动当前项目平台，配置：{settings['application_file']}")
         asr_name = settings["asr_config"].provider if settings["asr_config"] else "disabled"
@@ -371,7 +371,7 @@ async def run(settings):
         announce("[5/5] 平台将连接数据库、检查表结构并登记机器人；等待 Application startup complete。")
         http = settings["runtime"]["http"]
         announce(f"访问地址：http://{http['host']}:{http['port']}；Ctrl+C 停止平台，数据库保持运行。")
-        server = uvicorn.Server(uvicorn.Config(
+        server = PlatformServer(uvicorn.Config(
             app, host=http["host"], port=http["port"],
             ws="websockets-sansio", ws_max_size=settings["application"]["limits"]["max_frame_bytes"],
             timeout_graceful_shutdown=15, access_log=False, lifespan="on",

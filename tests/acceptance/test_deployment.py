@@ -7,8 +7,9 @@ import sys
 
 import httpx
 import pytest
+import uvicorn
 
-from robot_agent.deployment import build_app
+from robot_agent.deployment import PlatformServer, build_app
 from tests.fixtures.submission import wait_for_task
 
 
@@ -33,6 +34,40 @@ async def test_explicit_deployment_keeps_execution_disabled_without_approved_hos
             view = await wait_for_task(client, response.json()['task_id'])
             assert view['reason_code'] == 'NO_ONLINE_ROBOT' and view['state'] == 'BLOCKED'
             assert app.state.service.ownership is None
+
+
+async def test_shutdown_finishes_open_fleet_and_task_streams(postgres_store, configuration):
+    configuration["database"]["schema"] = await postgres_store.pool.fetchval("SELECT current_schema()")
+    app = build_app(configuration, environment={"TEST_DSN": os.environ["RO_AGENT_TEST_DSN"],
+                                                "TEST_USER_TOKEN": "web"})
+    server = PlatformServer(uvicorn.Config(app, timeout_graceful_shutdown=15, access_log=False))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        running = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if running.done():
+                        running.result()
+                        pytest.fail("Server did not start")
+                    await asyncio.sleep(0.01)
+            async with (
+                httpx.AsyncClient(base_url=base, headers={"Authorization": "Bearer web"}, trust_env=False) as web,
+                web.stream("GET", "/api/robot-agent/fleet/stream") as fleet,
+                web.stream("GET", "/api/robot-agent/tasks/stream") as tasks,
+            ):
+                fleet_lines, task_lines = fleet.aiter_lines(), tasks.aiter_lines()
+                assert "robots" in json.loads(await anext(fleet_lines))
+                assert json.loads(await anext(task_lines)) == {"type": "ready"}
+                server.should_exit = True
+                async with asyncio.timeout(3):
+                    assert await anext(fleet_lines, None) is None
+                    assert await anext(task_lines, None) is None
+                    await running
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(running, 5)
 
 
 def test_enabled_execution_requires_all_lock_coordinates():

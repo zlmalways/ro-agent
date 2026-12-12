@@ -22,6 +22,14 @@ class ChangeSubscription:
 class CustomerUpdates:
     def __init__(self):
         self._viewers = defaultdict(set)
+        self.closed = False
+
+    def close(self):
+        """Wake all viewers, including those waiting for their next heartbeat."""
+        self.closed = True
+        for viewers in self._viewers.values():
+            for subscription in viewers:
+                subscription.ready.set()
 
     @contextmanager
     def subscribe(self, customer_id):

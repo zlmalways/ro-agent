@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 
 import asyncpg
+import uvicorn
 
 from robot_agent.adapters.asr import DoubaoASR, DoubaoStream, OpenAIASR
 from robot_agent.adapters.aliyun_asr import AliyunASR
@@ -26,6 +27,15 @@ from robot_agent.runtime import Runtime, RuntimeOwnership, SubmissionOrderQueue
 
 
 _ASR_NOT_LOADED = object()
+
+
+class PlatformServer(uvicorn.Server):
+    async def shutdown(self, sockets=None):
+        # Uvicorn waits for HTTP responses before it runs the app's lifespan cleanup.
+        store = self.config.app.state.service.store
+        store.fleet_updates.close()
+        store.task_updates.close()
+        await super().shutdown(sockets=sockets)
 
 
 def _pcm_settings(configuration):

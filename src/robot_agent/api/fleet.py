@@ -71,8 +71,9 @@ async def stream_fleet(request: Request, selected: str | None = None):
         initial = True
         loop = asyncio.get_running_loop()
         heartbeat = loop.time() + 15
-        with resources.store.fleet_updates.subscribe(context.customer_id) as subscription:
-            while True:
+        feed = resources.store.fleet_updates
+        with feed.subscribe(context.customer_id) as subscription:
+            while not feed.closed:
                 dirty = subscription.take_changes()
                 now = datetime.now(timezone.utc)
                 dirty.update(key for key, deadline in deadlines.items() if deadline <= now)
