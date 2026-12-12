@@ -114,6 +114,8 @@ function requestErrorReason(error) {
     APPROVAL_POLICY_UNAVAILABLE:'批准权限检查暂不可用，无法受理这次批准。',
     APPROVAL_DENIED:'当前用户无权批准这个任务。',
     APPROVAL_VALIDITY_UNAVAILABLE:'无法确认批准的有效期限。',
+    CANCEL_EXECUTION_STARTED:'这条任务已经占用机器人或已发出动作。请查看最新状态，再决定是否停止当前动作。',
+    CANCEL_PLAN_CHANGED:'计划已更新。请核对当前计划，再决定是否取消。',
     CANCEL_POLICY_UNAVAILABLE:'停止权限检查暂不可用，无法受理这次停止。',
     EXECUTION_CONTROL_ID_REQUIRED:'缺少本轮任务或计划标识，请刷新任务状态。',
     EXECUTION_NOT_PAUSABLE:'当前状态不允许停止当前动作，请刷新任务状态。',
@@ -341,10 +343,11 @@ function taskActions(row) {
   if (canStop(row)) {
     const busy = row.pending ? submission?.stopRequested : stopRequests.get(stopKey(row))?.busy;
     const stop = node('button', row.interaction?.can_stop_execution ? '■ 停止当前动作' :
+      row.interaction?.cancel_unstarted_plan_id ? '取消任务' :
       row.interaction?.can_end_execution ? '结束本轮任务' : taskError(row) ? '请求停止机器人' : busy ? '正在停止…' : '■ 停止', 'quiet task-stop');
-    stop.setAttribute('aria-label', '停止任务：' + row.goal_text);
+    stop.setAttribute('aria-label', (row.interaction?.cancel_unstarted_plan_id ? '取消任务：' : '停止任务：') + row.goal_text);
     stop.disabled = Boolean(busy);
-    stop.onclick = () => row.pending ? stopSubmission() : stopTask(row);
+    stop.onclick = row.pending ? stopSubmission : stopTask.bind(null, {...row});
     actions.append(stop);
   }
   if (row.state === 'PAUSED' || row.state === 'PAUSE_REQUESTED') {
@@ -522,7 +525,8 @@ function updateControls() {
   $('cancel').hidden = !executionControls || !task?.interaction?.can_stop;
   $('cancel').disabled = writing || !canStop(task);
   $('cancel').textContent = executionPending.has(stopKey(task)) ? '正在停止…' :
-    task?.interaction?.can_stop_execution ? '■ 停止当前动作' : stopRequest?.busy ? '正在停止…' : '■ 停止执行';
+    task?.interaction?.can_stop_execution ? '■ 停止当前动作' : stopRequest?.busy ? '正在停止…' :
+    task?.interaction?.cancel_unstarted_plan_id ? '取消任务' : '■ 停止执行';
   $('resume-execution').hidden = !executionPaused;
   $('resume-execution').disabled = !canExecutionAction(task, 'resume');
   $('resume-execution').textContent = executionPending.has(stopKey(task)) ? '正在处理…' :
@@ -1243,7 +1247,10 @@ async function acceptSubmission(view, attempt) {
     if ($('goal').value.trim() === attempt.goal) $('goal').value = '';
     $('error').textContent = ''; renderConversation(view);
   }
-  if (attempt.stopRequested) await stopTask(view);
+  if (attempt.stopRequested) {
+    if (view.interaction?.can_pause || view.interaction?.cancel_unstarted_plan_id) await stopTask(view);
+    else if (canStop(view) && showReply) $('notice').textContent = '任务状态已变化，请核对当前操作后决定是否停止。';
+  }
   if (page === 'home') board.load();
   loadHistory();
 }
@@ -1462,7 +1469,9 @@ async function stopTask(task) {
   if (task.interaction?.can_stop_execution) return executionControl(task, 'pause');
   const id = task.task_id, turnKey = stopKey(task);
   if (!id || !canStop(task)) return;
-  const request = {key: crypto.randomUUID(), version: task.version ?? null, busy: true};
+  const body = {expected_version: task.version, expected_turn_id: task.turn_id};
+  if (task.interaction?.cancel_unstarted_plan_id) body.unstarted_plan_id = task.interaction.cancel_unstarted_plan_id;
+  const request = {key: crypto.randomUUID(), busy: true};
   stopRequests.set(turnKey, request);
   attemptedStops.add(turnKey);
   saveSessionList('deepleap.stop-attempts', attemptedStops);
@@ -1475,17 +1484,15 @@ async function stopTask(task) {
     if (currentTask?.task_id === id) renderConversation(view);
   };
   try {
-    if (request.version === null) {
-      const fresh = await api('/tasks/' + encodeURIComponent(id));
-      if (epoch !== identityEpoch) return;
-      observe(fresh);
-      if (endedStates.has(fresh.state) || fresh.state === 'CANCEL_REQUESTED' || fresh.cancel_result) return;
-      if (taskError(fresh) && taskError(fresh).execution_status !== 'UNKNOWN') return;
-      request.version = fresh.version;
+    if (!body.expected_turn_id || !Number.isInteger(body.expected_version)) {
+      request.rejected = true;
+      observe(await api('/tasks/' + encodeURIComponent(id)));
+      if (epoch === identityEpoch) $('notice').textContent = '任务资料已刷新，请核对后选择操作。';
+      return;
     }
     const view = await api('/tasks/' + encodeURIComponent(id) + '/cancel', {
       method: 'POST', headers: {'Content-Type': 'application/json', 'Idempotency-Key': request.key},
-      body: JSON.stringify({expected_version: request.version, expected_turn_id: task.turn_id || null})
+      body: JSON.stringify(body)
     });
     if (epoch !== identityEpoch) return;
     request.resolved = true;
@@ -1499,14 +1506,13 @@ async function stopTask(task) {
       // A newer status query can confirm cancellation before a lost POST reply
       // finally fails. Do not overwrite that authoritative state with an old error.
       const known = currentTask?.task_id === id ? currentTask : rows.find(row => row.task_id === id);
-      if (known && (endedStates.has(known.state) || known.state === 'CANCEL_REQUESTED')) {
+      if (known?.turn_id === body.expected_turn_id && (endedStates.has(known.state) || known.state === 'CANCEL_REQUESTED')) {
         request.resolved = true;
         return;
       }
       const rejected = error.status >= 400 && error.status < 500;
-      const detail = {'task version changed':'任务状态已变化', 'task already ended':'任务已经结束',
-        'request key content conflict':'请求编号对应的内容不一致', CANCEL_POLICY_UNAVAILABLE:'无法取得停止权限', NOT_FOUND:'未找到可访问的任务'}[error.message] || error.message;
-      const message = (rejected ? '停止请求未受理：' : '停止请求结果未确认：') + detail + '。不会再次发送停止请求，请刷新任务状态。';
+      const message = rejected ? '停止请求未受理：' + error.message :
+        '停止请求结果未确认：' + error.message + ' 请刷新任务状态。';
       request.rejected = rejected;
       request.error = message;
       $('notice').textContent = message;
@@ -1519,7 +1525,15 @@ async function stopTask(task) {
       try { const fresh = await api('/tasks/' + encodeURIComponent(id)); observe(fresh); } catch { /* Keep the previous facts. */ }
     }
   } finally {
-    if (epoch === identityEpoch) { request.busy = false; updateControls(); renderHistory(); }
+    if (epoch === identityEpoch) {
+      request.busy = false;
+      if (request.rejected) {
+        stopRequests.delete(turnKey);
+        attemptedStops.delete(turnKey);
+        saveSessionList('deepleap.stop-attempts', attemptedStops);
+      }
+      updateControls(); renderHistory(); board.refreshControls();
+    }
   }
 }
 

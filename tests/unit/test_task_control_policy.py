@@ -83,11 +83,11 @@ class TaskControlPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_running_robot_task_has_stop_control(self):
         task = replace(self.task, state="RUNNING", snapshot=self.snapshot, plan=self.plan,
                        commands=(self.command,))
-        controls = await self.service.interaction(self.user, task)
+        controls = await self.service.interaction(self.user, task, has_allocation=True)
         self.assertTrue(controls["can_stop"])
         self.assertTrue(controls["can_stop_execution"])
         self.assertFalse(controls["can_message"])
-        stranger = await self.service.interaction(TrustedContext("other", "user", "owner"), task)
+        stranger = await self.service.interaction(TrustedContext("other", "user", "owner"), task, has_allocation=True)
         self.assertFalse(stranger["can_stop"])
         self.assertFalse(stranger["can_stop_execution"])
 

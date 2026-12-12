@@ -155,6 +155,7 @@ class CancelInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int
     expected_turn_id: str | None = None
+    unstarted_plan_id: str | None = None
 
 
 class MessageInput(BaseModel):
@@ -252,7 +253,8 @@ async def cancel_task(task_id: str, body: CancelInput, request: Request):
         context = await request.app.state.identity.resolve_web(auth[7:])
         return asdict(await request.app.state.service.cancel(context, task_id, body.expected_version,
                                                               request.headers.get("idempotency-key", ""),
-                                                              expected_turn_id=body.expected_turn_id))
+                                                              expected_turn_id=body.expected_turn_id,
+                                                              unstarted_plan_id=body.unstarted_plan_id))
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
     except (ConflictError, PlanError) as exc:

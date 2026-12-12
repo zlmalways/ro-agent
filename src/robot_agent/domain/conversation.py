@@ -5,7 +5,14 @@ from .transitions import (EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resu
 ENDED = TERMINAL_TASK_STATES
 
 
-def conversation_interaction(task):
+def execution_pause_blocker(task, *, has_allocation):
+    if (not task or task.state not in {"READY", "RUNNING"} or not task.plan or not task.snapshot
+            or task.cancel_requested or task.cancel_result or task.advancement_stopped or task.result_disputed):
+        return "EXECUTION_NOT_PAUSABLE"
+    return None if has_allocation else "ALLOCATION_LOST"
+
+
+def conversation_interaction(task, *, has_allocation=False):
     if task is None or is_abandoned(task):
         phase = "idle"
     elif task.state in EXECUTION_PAUSE_STATES and not task.advancement_stopped and not task.result_disputed:
@@ -42,9 +49,7 @@ def conversation_interaction(task):
         "can_pause": phase == "planning" and cancellable,
         "can_decide": phase == "approval",
         "can_stop": phase in {"executing", "waiting_start"} and cancellable,
-        "can_stop_execution": bool(task and task.plan and task.snapshot and cancellable
-                                   and not task.advancement_stopped and not task.result_disputed
-                                   and task.state in {"READY", "RUNNING"}),
+        "can_stop_execution": execution_pause_blocker(task, has_allocation=has_allocation) is None,
         "can_resume_execution": resumable,
         "can_end_execution": bool(task and task.state == "PAUSED" and cancellable),
         "resume_next_step_id": following[0].step_id if following else None,

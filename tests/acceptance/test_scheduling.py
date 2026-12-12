@@ -182,6 +182,69 @@ async def test_browser_targets_b_with_a_online_and_next_turn_defaults_to_auto(co
                 await browser.close()
 
 
+@pytest.mark.parametrize("start_before_cancel", [False, True], ids=["queue-list", "dispatch-before-click-arrives"])
+async def test_browser_cancel_unstarted_plan(configuration, postgres_store, tmp_path, start_before_cancel):
+    async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, _):
+        async with robot_link(app, base) as robot, async_playwright() as pw:
+            async def submit_target(key):
+                response = await web.post("/api/robot-agent/tasks", headers={"Idempotency-Key": key},
+                                          json={"text": key, "requested_robot_binding_id": "test-binding"})
+                assert response.status_code == 202
+                return response.json()["task_id"]
+
+            await submit_target("holder")
+            first = json.loads(await asyncio.wait_for(robot.recv(), 5))
+            task_id = await submit_target("waiting")
+            queued = await wait_for_task(web, task_id, states={"QUEUED"})
+            assert queued["interaction"]["cancel_unstarted_plan_id"] == queued["plan_id"]
+            async with await pw.chromium.launch(channel="msedge") as browser:
+                page = await browser.new_page()
+                await page.goto(str(web.base_url))
+                await page.get_by_role("link", name="设置").click()
+                await page.get_by_label("访问凭据").fill("web")
+                await page.get_by_role("button", name="连接服务").click()
+                await expect(page.locator("#connection-status")).to_contain_text("已连接")
+                await page.get_by_role("link", name="任务", exact=True).click()
+                row = page.locator(f'#history [data-task-id="{task_id}"]')
+                if start_before_cancel:
+                    await row.locator(".task-open").click()
+                cancel = page.locator("#cancel") if start_before_cancel else row.locator(".task-stop")
+                await expect(cancel).to_have_text("取消任务")
+                clicks = []
+                path = f"/api/robot-agent/tasks/{task_id}/cancel"
+
+                async def deliver_click(route):
+                    clicks.append(route.request.post_data_json)
+                    if start_before_cancel:
+                        await robot.send(json.dumps({"type": "cmd_status", "cmd_id": first["cmd_id"],
+                                                     "state": "succeeded"}))
+                        command = json.loads(await asyncio.wait_for(robot.recv(), 5))
+                        assert command["type"] == "command" and command["plan_id"] == queued["plan_id"]
+                    await route.continue_()
+
+                await page.route("**" + path, deliver_click)
+                async with page.expect_response(lambda res: res.url.endswith(path)) as reply:
+                    await cancel.click()
+                assert (await reply.value).status == (409 if start_before_cancel else 200)
+                assert clicks == [{"expected_turn_id": queued["turn_id"], "expected_version": queued["version"],
+                                   "unstarted_plan_id": queued["plan_id"]}]
+                if start_before_cancel:
+                    await expect(page.locator("#notice")).to_contain_text("已经占用机器人")
+                    stop = page.locator("#cancel")
+                    await expect(stop).to_have_text("■ 停止当前动作")
+                    await expect(stop).to_be_enabled()
+                    view = (await web.get(f"/api/robot-agent/tasks/{task_id}")).json()
+                    assert view["state"] == "RUNNING" and view["cancel_result"] is None and view["pause_result"] is None
+                    await stop.click()
+                    frame = json.loads(await asyncio.wait_for(robot.recv(), 5))
+                    assert frame == {"type": "cancel", "cmd_id": view["result_summary"][0]["command_id"]}
+                else:
+                    await expect(row.locator(".history-state")).to_have_attribute("data-state", "CANCELLED")
+                    unchanged = await app.state.service.store.pool.fetchval(
+                        "SELECT task_id FROM ra_execution_guard WHERE binding_id='test-binding'")
+                    assert unchanged != queued["turn_id"] and unchanged is not None
+
+
 async def test_formal_web_to_simulator_success_is_persisted(configuration, postgres_store, tmp_path):
     add_b(configuration)  # B is registered but offline throughout.
     class ObservedSimulator(Simulator):

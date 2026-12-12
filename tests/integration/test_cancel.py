@@ -29,14 +29,22 @@ async def test_cancel_waits_for_robot_terminal_status(persisted_service, termina
 
 async def test_queue_cancel_sends_no_robot_cancel(persisted_service):
     service, robot = persisted_service
+    service.policy.result = "require_confirmation"
+    value = TaskInput("req", "web", "test", "")
+    first, second = [await submit_and_plan(service, CONTEXT, value, key) for key in ("first", "second")]
+    for task in (first, second):
+        view = await service.decide(CONTEXT, task.task_id, task.version, "approve", task.task_id,
+                                    expected_turn_id=task.turn_id, plan_id=task.plan_id)
+    assert view.state == "QUEUED" and view.interaction["cancel_unstarted_plan_id"] == view.plan_id
+
     async def forbidden_cancel(command):
         raise AssertionError("unstarted queue task cannot send cancel")
     robot.cancel = forbidden_cancel
-    view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    final = await service.cancel(CONTEXT, view.task_id, view.version, "cancel-key")
+    final = await service.cancel(CONTEXT, view.task_id, view.version, "cancel-key",
+                                 expected_turn_id=view.turn_id, unstarted_plan_id=view.plan_id)
     assert final.state == "CANCELLED"
     await service.dispatch_next("test-deployment")
-    assert robot.sent == []
+    assert [command.task_id for command in robot.sent] == [first.turn_id]
 
 
 async def test_dlv_cancel_write_uses_existing_wire_frame(persisted_service):

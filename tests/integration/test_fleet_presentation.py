@@ -3,7 +3,7 @@ from dataclasses import replace
 import json
 from unittest.mock import AsyncMock
 import pytest
-from robot_agent.domain.models import DependencyUnavailable, PlanError
+from robot_agent.domain.models import ConflictError, DependencyUnavailable, PlanError
 from tests.integration.test_scheduling import fleet, USER, ADMIN, INPUT  # noqa: F401
 from tests.fixtures.submission import submit_and_plan
 
@@ -143,6 +143,33 @@ async def test_task_allocation_plan_and_command_have_distinct_lifetimes(fleet):
     history = await service.history(USER, limit=10, before=None)
     assert history["tasks"][0]["plan_robot_binding_id"] == "test-binding"
     assert history["tasks"][0]["allocation_robot_binding_id"] == "test-binding"
+    home = await service.home_tasks(USER)
+    for controls in (running.interaction, history["tasks"][0]["interaction"], home[0]["interaction"]):
+        assert controls["can_stop_execution"]
+    paused = await service.pause_execution(
+        USER, running.task_id, running.version, "pause", expected_turn_id=running.turn_id,
+        plan_id=running.plan_id, expected_command_id=running.result_summary[0]["command_id"])
+    assert paused.state == "PAUSE_REQUESTED"
+
+
+async def test_unallocated_plan_can_only_cancel_whole_turn(fleet):
+    service, _, _, _, _, frames, connect = fleet
+    await connect("A")
+    service.policy.result = "require_confirmation"
+    first = await submit_and_plan(service, USER, INPUT, "first")
+    pending = await submit_and_plan(service, USER, INPUT, "new")
+    for plan in (first, pending):
+        task = await service.decide(USER, plan.task_id, plan.version, "approve", plan.task_id,
+                                    expected_turn_id=plan.turn_id, plan_id=plan.plan_id)
+    assert task.state == "QUEUED" and task.allocation_robot_binding_id is None
+    assert task.interaction["can_stop"] and not task.interaction["can_stop_execution"]
+    with pytest.raises(ConflictError, match="EXECUTION_NOT_PAUSABLE"):
+        await service.pause_execution(USER, task.task_id, task.version, "pause", expected_turn_id=task.turn_id,
+                                      plan_id=task.plan_id, expected_command_id="")
+    ended = await service.cancel(USER, task.task_id, task.version, "cancel", expected_turn_id=task.turn_id)
+    await service.dispatch_next("test-deployment")
+    assert ended.state == "CANCELLED" and len(frames["A"]) == 1
+    assert frames["A"][0]["plan_id"] == first.plan_id
 
 
 async def test_actual_robot_catalog_is_grounded_in_registered_capability(fleet):
@@ -179,7 +206,7 @@ async def test_clarification_and_cancel_display_no_current_allocation(fleet):
     assert planned.task_id == view.task_id and planned.turn_id == answer.turn_id != view.turn_id
     assert [m["content"] for m in planned.messages if m["role"] == "user"] == ["移动一下", INPUT.text]
     assert planned.state == "WAITING_APPROVAL" and planned.plan_robot_binding_id == "test-binding"
-    cancelled = await service.cancel(USER, planned.task_id, planned.version, "cancel-follow-up")
+    cancelled = await service.cancel(USER, planned.task_id, planned.version, "cancel-follow-up", expected_turn_id=planned.turn_id)
     assert cancelled.state == "CANCELLED" and cancelled.allocation_robot_binding_id is None
 
 

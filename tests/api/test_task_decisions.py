@@ -134,6 +134,85 @@ async def test_inflight_approval_cannot_change_the_next_turn(persisted_service, 
         assert not robot.sent
 
 
+@pytest.mark.parametrize("dispatch_wins", [False, True], ids=["still-queued", "robot-claimed"])
+async def test_cancel_displayed_unstarted_plan(persisted_service, postgres_store, dispatch_wins):
+    from robot_agent.domain.models import RobotEvent, TaskInput, TrustedContext
+    from tests.fixtures.submission import submit_and_plan
+
+    service, robot = persisted_service
+    user = TrustedContext("test-customer", "user", "test-user")
+    service.policy.result = "require_confirmation"
+    value = TaskInput("request", "web", "去桌边", "")
+    holder, target = [await submit_and_plan(service, user, value, key) for key in ("holder", "target")]
+
+    async def approve(view):
+        return await service.decide(user, view.task_id, view.version, "approve", view.turn_id,
+                                    expected_turn_id=view.turn_id, plan_id=view.plan_id)
+
+    await approve(holder)
+    # A plan saved with execution disabled represents a READY record from before immediate dispatch.
+    owner = service.ownership
+    service.ownership = None
+    try:
+        displayed = await approve(target)
+    finally:
+        service.ownership = owner
+    assert displayed.state == "READY"
+    path = "/api/robot-agent/tasks/" + target.task_id
+    body = {"expected_turn_id": displayed.turn_id, "expected_version": displayed.version,
+            "unstarted_plan_id": displayed.interaction["cancel_unstarted_plan_id"]}
+    assert body["unstarted_plan_id"] == target.plan_id
+    await service.dispatch_next("test-deployment")
+    queued = await service.get(user, target.task_id)
+    assert queued.state == "QUEUED" and queued.version > displayed.version
+    history = await service.history(user, limit=10, before=None)
+    row = next(row for row in history["tasks"] if row["turn_id"] == target.turn_id)
+    assert row["interaction"]["cancel_unstarted_plan_id"] == target.plan_id
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(api_app(service)), base_url="http://test") as client:
+        async def cancel(payload, key="cancel"):
+            return await client.post(path + "/cancel", json=payload, headers={**HEADERS, "Idempotency-Key": key})
+
+        if dispatch_wins:
+            for index in (0, 1):
+                command = robot.sent[index]
+                await service.on_robot_event(RobotEvent(f"done-{index}", command.customer_id, command.robot_binding_id,
+                                                        command.dispatch_generation, command.command_id, "succeeded"))
+                await service.dispatch_next("test-deployment")
+            running = await service.get(user, target.task_id)
+            assert running.state == "RUNNING" and robot.sent[-1].task_id == target.turn_id
+            for version in (displayed.version, running.version):
+                response = await cancel({**body, "expected_version": version})
+                assert response.status_code == 409 and response.json()["detail"] == "CANCEL_EXECUTION_STARTED"
+            latest = (await client.get(path, headers=HEADERS)).json()
+            assert latest["state"] == "RUNNING" and latest["cancel_result"] is None
+            assert latest["interaction"]["can_stop_execution"]
+            return
+
+        for rejected in ({**body, "unstarted_plan_id": "different"}, {**body, "expected_turn_id": holder.turn_id},
+                         {**body, "expected_version": queued.version + 1}, {**body, "expected_version": 0},
+                         {**body, "expected_turn_id": None}, {**body, "unstarted_plan_id": None}):
+            assert (await cancel(rejected)).status_code == 409
+        accepted = await cancel(body)
+        assert accepted.status_code == 200 and accepted.json()["state"] == "CANCELLED"
+        assert accepted.json()["cancel_result"]["code"] == "CANCEL_NOT_NEEDED"
+        assert [cmd.task_id for cmd in robot.sent] == [holder.turn_id]
+        next_turn = await client.post(path + "/messages", json={"text": "回原点"},
+                                      headers={**HEADERS, "Idempotency-Key": "next"})
+        assert next_turn.status_code == 202
+        next_id = next_turn.json()["turn_id"]
+        assert next_id != target.turn_id
+        await service.schedule_pending("test-deployment", task_id=next_id)
+        replay = await cancel(body)
+        assert replay.status_code == 200 and replay.json()["turn_id"] == target.turn_id
+        assert (await cancel(body, "another-click")).status_code == 409
+        latest = (await client.get(path, headers=HEADERS)).json()
+        assert (latest["turn_id"], latest["cancel_result"]) == (next_id, None)
+        assert await postgres_store.pool.fetchval(
+            "SELECT count(*) FROM ra_task_events WHERE task_id=$1 AND event_type='cancel_requested'",
+            target.turn_id) == 1
+
+
 async def test_provider_failure_after_acceptance_is_persistent_and_queryable(persisted_service, postgres_store):
     service, robot = persisted_service
     config = ProviderConfig("test", "https://provider.test/v1", "test-only", "test-model", 1)

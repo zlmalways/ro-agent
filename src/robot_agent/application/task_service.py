@@ -13,7 +13,7 @@ from robot_agent.domain.models import (
     PlanningRepair, PreflightBlocked, ReadinessBlocked, SendObservation, Task, TaskEvent, TaskView, TrustedContext,
 )
 from robot_agent.domain.errors import error_code, make_error, public_error, stop_task
-from robot_agent.domain.conversation import conversation_interaction
+from robot_agent.domain.conversation import conversation_interaction, execution_pause_blocker
 from robot_agent.domain.validation import validate_plan
 
 from .scheduling import AllocationResult, schedule
@@ -36,6 +36,12 @@ def plan_has_started(task, *, excluding=None):
     """Whether any action in this plan has been attempted outside PREPARED/NOT_SENT."""
     return any(command.dispatch_state not in {"PREPARED", "NOT_SENT"} for command in task.commands
                if command.command_id != excluding)
+
+
+def unstarted_execution(task, *, has_allocation):
+    return bool(task and task.plan and task.state in {"READY", "QUEUED"} and not has_allocation
+                and not (task.cancel_requested or task.cancel_result or task.result_disputed or task.advancement_stopped)
+                and not task.completed and not task.skipped_steps and not plan_has_started(task))
 
 
 def submission_digest(value, **scope):
@@ -100,8 +106,8 @@ class TaskService:
         self._work_errors = {}
         self._closing = False
 
-    async def interaction(self, context, task):
-        controls = conversation_interaction(task)
+    async def interaction(self, context, task, *, has_allocation=False):
+        controls = conversation_interaction(task, has_allocation=has_allocation)
         if context is not None:
             controller = await self.policy.can_control(context, task)
             controls["can_message"] &= controller
@@ -112,6 +118,8 @@ class TaskService:
                     controls[key] &= allowed and controller
             if controls["can_decide"]:
                 controls["can_decide"] = await self.policy.can_approve(context, task)
+        controls["cancel_unstarted_plan_id"] = (task.plan.plan_id if controls["can_stop"]
+                                              and unstarted_execution(task, has_allocation=has_allocation) else None)
         return controls
 
     async def require_conversation_control(self, tx, context, conversation_id):
@@ -156,8 +164,9 @@ class TaskService:
             messages.append({"message_id": "legacy:" + task.task_id + ":unsupported", "turn_id": task.task_id,
                              "seq": len(messages) + 1, "role": "assistant", "message_kind": "unsupported",
                              "content": "当前能力无法完成这个任务。"})
-        return replace(view, messages=tuple(messages),
-                       interaction=await self.interaction(context or tx.context, task))
+        controls = await self.interaction(context or tx.context, task,
+                                          has_allocation=view.allocation_robot_binding_id is not None)
+        return replace(view, messages=tuple(messages), interaction=controls)
 
     async def _record_conversation_change(self, tx, change, assistant_message=None):
         task = change.task
@@ -729,12 +738,12 @@ class TaskService:
                 expected_turn_id, plan_id, expected_command_id, "pause_execution")
             if replay:
                 return await self.view_in_transaction(tx, task, context=context)
-            if not conversation_interaction(task)["can_stop_execution"]:
-                raise ConflictError("EXECUTION_NOT_PAUSABLE")
+            binding_id = await tx.task_allocation_binding(task)
+            blocker = execution_pause_blocker(task, has_allocation=binding_id is not None)
+            if blocker:
+                raise ConflictError(blocker)
             if self.ownership is None or not await self.ownership.healthy():
                 raise DependencyUnavailable("OWNERSHIP_UNAVAILABLE")
-            if await tx.task_allocation(task) is None:
-                raise ConflictError("ALLOCATION_LOST")
             current = next(iter(inflight_commands(task)), None)
             if (current.command_id if current else "") != expected_command_id:
                 raise ConflictError("CURRENT_ACTION_CHANGED")
@@ -847,16 +856,22 @@ class TaskService:
         await self._wait_for_command_write(command)
         return await self.get_turn(context, conversation_id, expected_turn_id)
 
-    async def cancel(self, context, task_id, expected_version, request_key, *, expected_turn_id=None):
+    async def cancel(self, context, task_id, expected_version, request_key, *,
+                     expected_turn_id=None, unstarted_plan_id=None):
         if not request_key:
             raise PlanError("REQUEST_KEY_REQUIRED")
         payload = [task_id, expected_version]
         if expected_turn_id is not None:
             payload.append(expected_turn_id)
+        if unstarted_plan_id is not None:
+            if not expected_turn_id or not unstarted_plan_id:
+                raise PlanError("EXECUTION_CONTROL_ID_REQUIRED")
+            payload.append(unstarted_plan_id)
         digest = sha256(json.dumps(payload).encode()).hexdigest()
         async with self.store.system_unit_of_work() as tx:
             existing = await tx.get_request(context.customer_id, context.actor_id, request_key, "cancel")
-            task = await tx.conversation_task(task_id, for_update=True)
+            task = (await tx.load_task(existing[1]) if existing else
+                    await tx.conversation_task(task_id, for_update=True))
             if not await self.policy.can_control(context, task):
                 raise NotFoundError("object not found")
             if existing:
@@ -865,16 +880,29 @@ class TaskService:
                 return await self.view_in_transaction(tx, task, context=context)
             if expected_turn_id is not None and task.task_id != expected_turn_id:
                 raise ConflictError("turn version changed")
+            if expected_turn_id is None and task.turn_seq > 1:
+                raise ConflictError("EXECUTION_CONTROL_ID_REQUIRED")
+            if unstarted_plan_id is not None and (not task.plan or task.plan.plan_id != unstarted_plan_id):
+                raise ConflictError("CANCEL_PLAN_CHANGED")
             if task.cancel_requested:
                 # A new HTTP idempotency key never creates another physical stop
                 # attempt for the same task. Preserve the first delivery result.
                 await tx.put_request(context.customer_id, context.actor_id, request_key, digest, task.task_id, "cancel")
                 return await self.view_in_transaction(tx, task, context=context)
-            if task.version != expected_version:
-                raise ConflictError("task version changed")
             if not await self.policy.can_cancel(context, task):
                 raise PermissionError("CANCEL_POLICY_UNAVAILABLE")
             task = self._current_execution(task)
+            if unstarted_plan_id is not None:
+                allocated = await tx.task_allocation_binding(task) is not None
+                if allocated or plan_has_started(task):
+                    raise ConflictError("CANCEL_EXECUTION_STARTED")
+                if not unstarted_execution(task, has_allocation=allocated):
+                    raise ConflictError("task version changed")
+                # A queue update may advance the version without changing what this click cancels.
+                if not 1 <= expected_version <= task.version:
+                    raise ConflictError("task version changed")
+            elif task.version != expected_version:
+                raise ConflictError("task version changed")
             controls = conversation_interaction(task)
             if not (controls["can_pause"] or controls["can_stop"] or controls["can_decide"] or controls["can_end_execution"]
                     or (controls["can_message"] and task.state == "NEEDS_CLARIFICATION")):
@@ -919,7 +947,7 @@ class TaskService:
                 await tx.append_event(task.task_id, TaskEvent("cancel_delivery", dict(changed.cancel_result)))
         else:
             await self._cancel_invalid_planning()
-        return await self.get(context, changed.conversation_id or changed.task_id)
+        return await self.get_turn(context, task_id, task.task_id)
 
     async def answer(self, context, task_id, clarification_id, answer, expected_version, request_key):
         if not answer.strip() or not request_key:
@@ -1743,7 +1771,8 @@ class TaskService:
                            pause_step_id=task.pause_step_id, pause_command_id=task.pause_command_id,
                            pause_result=task.pause_result, skipped_steps=task.skipped_steps,
                            result_disputed=task.result_disputed, turn_seq=task.turn_seq,
-                           interaction=await self.interaction(context, task))
+                           interaction=await self.interaction(
+                               context, task, has_allocation=row["allocation_robot_binding_id"] is not None))
         return {"tasks": page, "next_before": page[-1]["queue_seq"] if len(rows) > limit else None,
                 "state_counts": state_counts}
 
