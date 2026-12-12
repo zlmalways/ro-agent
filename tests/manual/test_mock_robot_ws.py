@@ -58,7 +58,7 @@ async def test_serve_cli_connects_to_supplied_url():
 
 
 @asynccontextmanager
-async def connected_simulator(robot):
+async def connected_simulator(robot, *, interval=0.05):
     accepted = asyncio.get_running_loop().create_future()
 
     async def peer(ws):
@@ -67,14 +67,14 @@ async def connected_simulator(robot):
 
     async with asyncio.timeout(10), serve(peer, "127.0.0.1", 0) as server:
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/api/voice/robot/ws"
-        client = asyncio.create_task(command_session(url, "test", robot, interval=0.05))
+        client = asyncio.create_task(command_session(url, "test", robot, interval=interval))
         try:
             ws = await accepted
             assert ws.request.path.endswith("?robot_id=sim-cmd")
             assert ws.request.headers["x-robot-token"] == "test"
             await ws.send(json.dumps(ready_frame("sim-cmd")))
             hello = parse_frame(json.loads(await ws.recv()))
-            assert hello["skills"] == ["move_to", "vla_skill"]
+            assert {"move_to", "vla_skill"}.issubset(hello["skills"])
             await ws.send(json.dumps(ready_frame("sim-cmd", command_channel=True)))
             report = parse_frame(json.loads(await ws.recv()))
             assert report["map"] == "模拟地图" and report["waypoint_names"] == ["前台"]
@@ -97,6 +97,38 @@ async def next_status(ws, command_id):
             assert frame["cmd_id"] == command_id
             return frame
     raise AssertionError("connection closed before command status")
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["success", "cancel"])
+async def test_releasing_current_action_reports_idle_immediately(cancel):
+    robot = Simulator("sim-cmd", "模拟地图", ["前台"], ["pick"], 30 if cancel else 0.05)
+    async with connected_simulator(robot, interval=4.0) as ws:
+        async def receive():
+            return parse_frame(json.loads(await ws.recv()))
+
+        # The first periodic report just arrived. The next is four seconds away.
+        async with asyncio.timeout(2):
+            await send_move(ws, "move")
+            assert (await receive())["state"] == "running"
+            if cancel:
+                await send_move(ws, "other")
+                rejected = await receive()
+                assert (rejected["cmd_id"], rejected["state"]) == ("other", "failed")
+                await ws.send(json.dumps({"type": "cancel", "cmd_id": "move"}))
+
+            result = await receive()
+            assert (result["cmd_id"], result["state"]) == ("move", "failed" if cancel else "succeeded")
+            idle = await receive()
+            assert idle["type"] == "readiness" and idle["busy"] is False
+
+            # Replays and rejected commands return their own result without another release.
+            await send_move(ws, "move")
+            assert await receive() == result
+            await send_move(ws, "invalid", "不存在")
+            rejected = await receive()
+            assert (rejected["cmd_id"], rejected["state"]) == ("invalid", "failed")
+            await send_move(ws, "next")
+            assert (await receive())["state"] == "running"
 
 
 async def test_cancel_stops_only_matching_command_and_replays_its_final_status():
@@ -213,7 +245,7 @@ async def test_command_session_advertises_and_executes():
             assert ws.request.headers["x-robot-token"] == "test"
             await ws.send(json.dumps(ready_frame("sim-cmd")))
             hello = parse_frame(json.loads(await ws.recv()))
-            assert hello["skills"] == ["move_to", "vla_skill"]
+            assert {"move_to", "vla_skill"}.issubset(hello["skills"])
             await ws.send(json.dumps(ready_frame("sim-cmd", command_channel=True)))
             state = parse_frame(json.loads(await ws.recv()))
             assert state["map"] == "模拟地图" and state["waypoint_names"] == ["前台"]

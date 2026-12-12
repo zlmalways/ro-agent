@@ -139,6 +139,7 @@ async def command_session(url, token, robot, interval=DEFAULT_REPORT_INTERVAL):
         await ready(ws, robot.robot_id, command=True)
         log.info("command connected: %s map=%s waypoints=%s", robot.robot_id, robot.map_name, robot.waypoints)
         next_report = clock() + interval
+        report_release = False
         try:
             while True:
                 now = clock()
@@ -146,9 +147,12 @@ async def command_session(url, token, robot, interval=DEFAULT_REPORT_INTERVAL):
                     result = robot.finish("succeeded", "simulated action complete")
                     await ws.send(json.dumps(result))
                     log.info("%s %s", result["cmd_id"], result["state"])
-                if now >= next_report:
+                    report_release = True
+                if report_release or now >= next_report:
                     await ws.send(json.dumps(robot.readiness()))
-                    next_report = now + interval
+                    report_release = False
+                    if now >= next_report:
+                        next_report = now + interval
                 deadline = min(next_report, robot.finish_at) if robot.active is not None else next_report
                 try:
                     raw = await asyncio.wait_for(ws.recv(), max(0.001, deadline - clock()))
@@ -157,7 +161,9 @@ async def command_session(url, token, robot, interval=DEFAULT_REPORT_INTERVAL):
                 frame = json.loads(raw)
                 if frame.get("type") in {"command", "cancel"}:
                     log.info("received %s", json.dumps(frame, ensure_ascii=False))
+                previous_action = robot.active
                 reply = robot.handle(frame, clock())
+                report_release = previous_action is not None and robot.active is None
                 if reply:
                     await ws.send(json.dumps(reply))
                     log.info("%s %s %s", reply["cmd_id"], reply["state"], reply["detail"])
