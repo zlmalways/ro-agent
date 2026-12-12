@@ -130,7 +130,11 @@ async def test_task_allocation_plan_and_command_have_distinct_lifetimes(fleet):
     approved = await service.decide(
         ADMIN, view.task_id, view.version, "approve", "approve", expected_turn_id=view.turn_id, plan_id=view.plan_id
     )
-    assert approved.state == "READY" and approved.allocation_robot_binding_id is None
+    assert approved.state == "RUNNING" and approved.allocation_robot_binding_id == "test-binding"
+    history = await service.history(USER, limit=10, before=None)
+    home = await service.home_tasks(USER)
+    for controls in (approved.interaction, history["tasks"][0]["interaction"], home[0]["interaction"]):
+        assert controls["can_stop_execution"]
     await service.dispatch_next("test-deployment")
     running = await service.get(USER, view.task_id)
     assert running.allocation_robot_binding_id == "test-binding"

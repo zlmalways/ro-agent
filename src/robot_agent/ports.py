@@ -30,6 +30,8 @@ class RobotPort(Protocol):
 
 
 class TaskTransaction(Protocol):
+    async def get_binding(self, customer_id: str, binding_id: str, *, for_update: bool = False) -> Mapping | None: ...
+
     async def task_visible(self, task_id: str) -> bool: ...
 
     async def conversation_task(self, conversation_id: str, *, for_update: bool = False,

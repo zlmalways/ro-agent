@@ -528,7 +528,7 @@ async def test_queue_and_pinned_plan_do_not_reserve_the_robot(configuration, pos
             assert not reason
             # A plan can name A before the task actually takes its lock.
             binding = await tx.get_binding(context.customer_id, "test-binding")
-            snap = await service.resources.workflow_snapshot(tx, context, binding)
+            snap = await service.resources.snapshot_for_binding(tx, context, binding)
             step = PlanStep("s1", "move_to", {"location": "研发桌一"}, (), (snap.waypoints["研发桌一"],))
             await tx.save_task(replace(task, version=2, plan=Plan("queued-plan", 1, (step,), snap.snapshot_id),
                                        snapshot=snap))

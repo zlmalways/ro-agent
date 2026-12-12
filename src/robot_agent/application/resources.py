@@ -154,9 +154,7 @@ class Resources:
                 raise DependencyUnavailable("ROBOT_DISABLED", source="resources")
             if binding["isolation_reason"]:
                 raise DependencyUnavailable("ROBOT_ISOLATED", source="resources")
-            environment = await tx.current_resource(context.customer_id, binding["binding_id"], "environment")
-            capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
-        return await self._snapshot(context, binding, environment, capability)
+            return await self.snapshot_for_binding(tx, context, binding)
 
     def _current_report(self, context, binding):
         if self.reported_state is None:
@@ -215,7 +213,7 @@ class Resources:
                                min(deadlines) if deadlines else None,
                                captured_at=now.isoformat(), freshness_seconds=self.freshness_seconds)
 
-    async def workflow_snapshot(self, tx, context, binding):
+    async def snapshot_for_binding(self, tx, context, binding):
         environment = await tx.current_resource(context.customer_id, binding["binding_id"], "environment")
         capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
         return await self._snapshot(context, binding, environment, capability)
@@ -240,7 +238,7 @@ class Resources:
             if (not binding["enabled"] or binding["isolation_reason"]
                     or online.get(binding_id) != binding["connection_generation"]):
                 raise PlanError("当前无法核实这台机器人的可用动作，请刷新机器人资料。")
-            snapshot = await self.workflow_snapshot(tx, context, binding)
+            snapshot = await self.snapshot_for_binding(tx, context, binding)
             for index, step in enumerate(steps, 1):
                 action = step["action"]
                 target = CandidateStep(str(index), action, step["args"], ())

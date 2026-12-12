@@ -65,7 +65,7 @@ class MemoryTestStore:
         return next((deepcopy(task) for task in self.tasks.values() if task.customer_id == event.customer_id
                      and any(command.command_id == event.cmd_id for command in task.commands)), None)
 
-    async def get_binding(self, customer_id, binding_id):
+    async def get_binding(self, customer_id, binding_id, *, for_update=False):
         if customer_id == "test-customer" and binding_id == "test-binding":
             return {"customer_id": customer_id, "binding_id": binding_id, "enabled": True,
                     "isolation_reason": "", "connection_generation": 1}
@@ -78,6 +78,16 @@ class MemoryTestStore:
         return [deepcopy(task) for task in self.tasks.values() if task.customer_id == binding["customer_id"]
                 and ((task.snapshot and task.snapshot.robot_binding_id == binding["binding_id"])
                      or (task.state == "PLANNING" and task.planning_robot_id == binding["binding_id"]))]
+
+    async def has_earlier_dispatch(self, task, binding_id):
+        for previous in self.tasks.values():
+            if previous.task_id == task.task_id:
+                break
+            if (previous.customer_id == task.customer_id and previous.state in {"QUEUED", "READY"}
+                    and previous.plan and previous.snapshot.robot_binding_id == binding_id
+                    and not (previous.cancel_requested or previous.result_disputed or previous.advancement_stopped)):
+                return True
+        return False
 
     async def list_tasks(self):
         return deepcopy(list(self.tasks.values()))
@@ -100,6 +110,10 @@ class MemoryTestStore:
     async def task_allocation_binding(self, task):
         allocation = await self.task_allocation(task)
         return allocation.robot_binding_id if allocation else None
+
+    async def allocation_holders(self, customer_id, binding_ids):
+        return {binding: self.slots[customer_id, binding].task_id for binding in binding_ids
+                if (customer_id, binding) in self.slots}
 
     async def allocations(self, customer_id):
         return {binding: deepcopy(value) for (customer, binding), value in self.slots.items() if customer == customer_id}
@@ -172,14 +186,14 @@ class TestResources:
         return [await self.snapshot(context)]
 
     async def snapshot(self, context, binding_id=None):
-        generation = 1
-        # These tests simulate resources, but must use the current connection
-        # generation when they exercise the real PostgreSQL/WS adapters.
+        binding = None
         if getattr(self, "store", None) is not None:
             async with self.store.system_unit_of_work() as tx:
                 binding = await tx.get_binding(context.customer_id, binding_id or "test-binding")
-            if binding:
-                generation = binding["connection_generation"]
+        return await self.snapshot_for_binding(None, context, binding)
+
+    async def snapshot_for_binding(self, tx, context, binding):
+        generation = binding["connection_generation"] if binding else 1
         return ContextSnapshot(
             customer_id=context.customer_id, robot_binding_id="test-binding", generation=generation,
             skills=frozenset({"move_to", "vla_skill"}),

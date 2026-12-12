@@ -219,6 +219,12 @@ class TaskTransaction:
         self.fleet_changes = set()
         self.task_changes = set()
 
+    async def get_binding(self, customer_id, binding_id, *, for_update=False):
+        self._check_customer(customer_id)
+        query = f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2"
+        row = await self.connection.fetchrow(query + (" FOR UPDATE" if for_update else ""), customer_id, binding_id)
+        return dict(row) if row else None
+
     async def task_allocation_binding(self, task):
         self._check_customer(task.customer_id)
         return await self.connection.fetchval("""SELECT binding_id FROM ra_execution_guard
@@ -808,6 +814,16 @@ class SystemTaskTransaction(TaskTransaction):
         task_ids = await self.connection.fetch("SELECT task_id FROM ra_tasks ORDER BY queue_seq")
         return [await self.load_task(row["task_id"]) for row in task_ids]
 
+    async def has_earlier_dispatch(self, task, binding_id):
+        return await self.connection.fetchval("""
+            SELECT EXISTS (
+                SELECT 1 FROM ra_tasks t JOIN ra_units u
+                  ON (u.customer_id, u.task_id, u.plan_id) = (t.customer_id, t.task_id, t.active_plan_id)
+                WHERE t.customer_id=$1 AND u.binding_id=$2 AND t.state IN ('READY','QUEUED')
+                  AND NOT (t.cancel_requested OR t.result_disputed OR t.advancement_stopped)
+                  AND t.queue_seq < (SELECT queue_seq FROM ra_tasks WHERE customer_id=$1 AND task_id=$3)
+            )""", task.customer_id, binding_id, task.task_id)
+
     async def find_event_task(self, event):
         task_id = await self.connection.fetchval("SELECT task_id FROM ra_commands WHERE customer_id=$1 AND command_id=$2 AND binding_id=$3",
                                                   event.customer_id, event.cmd_id, event.robot_binding_id)
@@ -843,15 +859,13 @@ class SystemTaskTransaction(TaskTransaction):
         self.task_changes.add((task.customer_id, task.task_id))
         return RobotAllocation(task.customer_id, task.task_id, snapshot.robot_binding_id, snapshot, allocation_id)
 
-    async def get_binding(self, customer_id, binding_id):
-        row = await self.connection.fetchrow(f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2",
-                                             customer_id, binding_id)
-        return dict(row) if row else None
+    async def allocation_holders(self, customer_id, binding_ids):
+        rows = await self.connection.fetch("SELECT binding_id, task_id FROM ra_execution_guard WHERE customer_id=$1"
+                                           " AND binding_id=ANY($2::text[])", customer_id, list(binding_ids))
+        return {row["binding_id"]: row["task_id"] for row in rows}
 
     async def occupied_bindings(self, customer_id, binding_ids):
-        rows = await self.connection.fetch("SELECT binding_id FROM ra_execution_guard WHERE customer_id=$1"
-                                           " AND binding_id=ANY($2::text[])", customer_id, list(binding_ids))
-        return {row["binding_id"] for row in rows}
+        return set(await self.allocation_holders(customer_id, binding_ids))
 
     async def workflow_holder(self, context, binding_id):
         # Read the pending plan only for its owner;
