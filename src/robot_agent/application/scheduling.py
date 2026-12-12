@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Sequence
 
-from robot_agent.domain.models import ContextSnapshot, Task, TaskInput
+from robot_agent.domain.models import ContextSnapshot, Task
 
 
 @dataclass(frozen=True)
@@ -12,8 +12,7 @@ class SchedulingResult:
     reason_code: str = ""
 
 
-def select_single_candidate(task: TaskInput, candidates: Sequence[ContextSnapshot]) -> SchedulingResult:
-    # The task is the scheduling input boundary. This first policy only counts candidates.
+def select_single_candidate(candidates: Sequence[ContextSnapshot]) -> SchedulingResult:
     if not candidates:
         return SchedulingResult(reason_code="NO_ONLINE_ROBOT")
     if len(candidates) != 1:
@@ -50,7 +49,7 @@ def available_choice(task, candidates, allocations):
         elif busy is not True:
             unknown = True
     if available:
-        choice = select_single_candidate(TaskInput(task.task_id, "task", task.goal_text, ""), available)
+        choice = select_single_candidate(available)
         return choice.snapshot, choice.reason_code, False
     if unknown:
         return None, "ROBOT_STATE_UNKNOWN", False

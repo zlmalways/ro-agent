@@ -1163,7 +1163,7 @@ class TaskService:
         except (PlanError, PreflightBlocked, DependencyUnavailable, PermissionError) as exc:
             await self._save_blocked(tx, task, exc, phase="dispatch")
             return
-        command = await self._prepare_checked_dispatch(tx, task, context, snapshot, check, approvals)
+        command = await self._prepare_checked_dispatch(tx, task, snapshot, check, approvals)
         if command:
             tx.on_commit(self._start_command_write, task, command)
         return command
@@ -1262,11 +1262,11 @@ class TaskService:
             current = await self._reload_execution(tx, task, for_update=True)
             if current.version != task.version or inflight_commands(current):
                 return
-            command = await self._prepare_checked_dispatch(tx, current, context, snapshot, check, approvals)
+            command = await self._prepare_checked_dispatch(tx, current, snapshot, check, approvals)
         if command:
             await self._send_command(current, command)
 
-    async def _prepare_checked_dispatch(self, tx, task, context, snapshot, check, approvals):
+    async def _prepare_checked_dispatch(self, tx, task, snapshot, check, approvals):
         if check.authorization != "allow":
             started = any(item.dispatch_state not in {"PREPARED", "NOT_SENT"} for item in task.commands)
             state = "WAITING_APPROVAL" if check.authorization == "require_confirmation" and not started and not approvals else "BLOCKED"
@@ -1291,7 +1291,7 @@ class TaskService:
             await tx.append_event(task.task_id, TaskEvent("dispatch_blocked", {"reason_code": reason}))
             await self._release_unstarted(tx, task)
             return
-        prepared = self.executor.prepare(context, None, task)
+        prepared = self.executor.prepare(task)
         if prepared.command is None:
             return
         allocation = await tx.task_allocation(task)

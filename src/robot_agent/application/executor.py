@@ -8,8 +8,7 @@ from robot_agent.domain.transitions import check_transition, remaining_steps
 
 
 class Executor:
-    def prepare(self, context, unit, facts):
-        task = facts
+    def prepare(self, task):
         if task.state not in {"READY", "QUEUED", "RUNNING"} or task.result_disputed or task.advancement_stopped:
             return ChangeSet(task)
         if any(item.step_id not in task.skipped_steps and item.outcome not in {"SUCCEEDED", "FAILED"}
