@@ -31,18 +31,18 @@ async def test_restart_with_empty_session_records_each_step(postgres_store, appr
                                            args={"location": "test-table"}, depends_on=["s2"]))
     task = await submit_and_plan(old, USER, INPUT, "old")
     if approved:
-        await old.dispatch_next("test-deployment")
+        await old._dispatch_pending(wait_for_send=True)
         first, = robot.sent
         await old.on_robot_event(RobotEvent("arrived", USER.customer_id, "test-binding", 1,
                                            first.command_id, "succeeded"))
-        await old.dispatch_next("test-deployment")
+        await old._dispatch_pending(wait_for_send=True)
         assert [c.step_id for c in robot.sent] == ["s1", "s2"]
     else:
         assert task.state == "WAITING_APPROVAL"
     fresh, after_restart = new_service()
     for _ in range(2):
         await fresh.recover("test-deployment")
-        await fresh.dispatch_next("test-deployment")
+        await fresh._dispatch_pending(wait_for_send=True)
     view = await fresh.get(USER, task.task_id)
     assert view.state == "CANCELLED" and view.allocation_robot_binding_id is None
     assert view.error["execution_status"] == ("UNKNOWN" if approved else "NOT_SENT")
@@ -74,7 +74,7 @@ async def test_restart_ends_every_unfinished_state(persisted_service, postgres_s
         assert (ended.plan, ended.snapshot, ended.goal_text, ended.answers) == (old.plan, old.snapshot, old.goal_text, old.answers)
         assert await tx.task_allocation(ended) is None
     await service.schedule_pending("test-deployment")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert not robot.sent
     # Original request replay is historical lookup, never a restart retry.
     again = await service.submit(USER, INPUT, "old")
@@ -101,14 +101,14 @@ async def test_restart_preserves_already_ended_task(persisted_service, postgres_
 async def test_old_receipt_only_updates_history_and_never_releases_new_task(persisted_service, postgres_store, receipt):
     service, robot = persisted_service
     old = await submit_and_plan(service, USER, INPUT, "old")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     command = robot.sent[0]
     await service.recover("test-deployment")
     ended = await service.get(USER, old.task_id)
     assert ended.state == "CANCELLED" and ended.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     new = await submit_and_plan(service, USER, INPUT, "new")
     assert new.state == "READY" and new.allocation_robot_binding_id is None
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert (await service.get(USER, new.task_id)).allocation_robot_binding_id == "test-binding"
     assert len(robot.sent) == 2
     async def feedback(key, state):
@@ -128,7 +128,7 @@ async def test_old_receipt_only_updates_history_and_never_releases_new_task(pers
         assert (await tx.load_task(old.task_id)).completed == ()
     await service.on_robot_disconnected({"customer_id": USER.customer_id, "binding_id": "test-binding"}, 1)
     assert (await service.get(USER, old.task_id)).reason_code == "RESTART_TASK_LOST"
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert len(robot.sent) == 2
 
 
@@ -148,7 +148,7 @@ async def test_start_without_execution_also_ends_old_tasks(persisted_service):
 async def test_restart_commit_failure_rolls_back_and_runtime_never_starts(persisted_service, postgres_store):
     service, _ = persisted_service
     a = await submit_and_plan(service, USER, INPUT, "a")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert (await service.get(USER, a.task_id)).allocation_robot_binding_id == "test-binding"
     b = await service.submit(USER, INPUT, "b")
     before = [await service.get(USER, task.task_id) for task in (a, b)]
@@ -265,7 +265,7 @@ async def test_protected_planning_return_still_allows_cancel_and_shutdown(persis
             assert not service._planning
         release.set()
         await asyncio.wait_for(pending, 3)
-        await service.dispatch_next("test-deployment")
+        await service._dispatch_pending(wait_for_send=True)
         assert not robot.sent
     finally:
         release.set()

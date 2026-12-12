@@ -16,6 +16,7 @@ from robot_agent.domain.models import (
     Command, ConflictError, ContextSnapshot, NotFoundError, Plan, PlanStep, RobotAllocation, Task,
 )
 from robot_agent.domain.errors import make_error
+from robot_agent.domain.transitions import TERMINAL_TASK_STATES
 from robot_agent.application.fleet_updates import CustomerUpdates
 
 
@@ -816,6 +817,37 @@ class SystemTaskTransaction(TaskTransaction):
     async def list_tasks(self):
         task_ids = await self.connection.fetch("SELECT task_id FROM ra_tasks ORDER BY queue_seq")
         return [await self.load_task(row["task_id"]) for row in task_ids]
+
+    async def list_pending_task_ids(self) -> list[str]:
+        rows = await self.connection.fetch("""
+            SELECT task_id FROM ra_tasks
+            WHERE state IN ('RECEIVED', 'QUEUED') AND active_plan_id IS NULL
+            ORDER BY queue_seq""")
+        return [row["task_id"] for row in rows]
+
+    async def list_dispatch_tasks(self) -> list[Task]:
+        rows = await self.connection.fetch("""
+            SELECT task_id FROM ra_tasks
+            WHERE state IN ('READY', 'QUEUED', 'RUNNING') AND active_plan_id IS NOT NULL
+              AND NOT (cancel_requested OR result_disputed OR advancement_stopped)
+            ORDER BY queue_seq FOR SHARE""")
+        return [await self.load_task(row["task_id"]) for row in rows]
+
+    async def list_disabled_task_ids(self) -> list[str]:
+        # Match _abandon_if_disabled: ownership, active plan, planning, then explicit request.
+        rows = await self.connection.fetch("""
+            SELECT t.task_id FROM ra_tasks t
+            LEFT JOIN ra_execution_guard g ON g.customer_id=t.customer_id
+                AND g.task_id=t.task_id AND g.deployment_id=$1
+            LEFT JOIN ra_plans p ON p.customer_id=t.customer_id
+                AND p.task_id=t.task_id AND p.plan_id=t.active_plan_id
+            JOIN ra_robot_bindings b ON b.customer_id=t.customer_id AND b.binding_id=COALESCE(
+                g.binding_id, p.snapshot->>'robot_binding_id',
+                CASE WHEN t.state='PLANNING' THEN t.planning_robot_id END,
+                t.requested_robot_binding_id)
+            WHERE NOT b.enabled AND t.state <> ALL($2::text[])
+            ORDER BY t.queue_seq""", self.deployment_id, list(TERMINAL_TASK_STATES))
+        return [row["task_id"] for row in rows]
 
     async def has_earlier_dispatch(self, task, binding_id):
         return await self.connection.fetchval("""

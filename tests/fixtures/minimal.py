@@ -6,6 +6,7 @@ import asyncio
 from uuid import uuid4
 
 from robot_agent.application.task_service import TaskService
+from robot_agent.domain.transitions import TERMINAL_TASK_STATES
 from robot_agent.domain.models import ActionCatalog, CandidatePlan, ConflictError, ContextSnapshot, RobotAllocation, SendObservation
 
 
@@ -91,6 +92,32 @@ class MemoryTestStore:
 
     async def list_tasks(self):
         return deepcopy(list(self.tasks.values()))
+
+    async def list_pending_task_ids(self):
+        return [task.task_id for task in self.tasks.values()
+                if task.state in {"RECEIVED", "QUEUED"} and task.plan is None]
+
+    async def list_dispatch_tasks(self):
+        return [deepcopy(task) for task in self.tasks.values()
+                if task.state in {"READY", "QUEUED", "RUNNING"} and task.plan and task.snapshot
+                and not (task.cancel_requested or task.result_disputed or task.advancement_stopped)]
+
+    async def list_disabled_task_ids(self):
+        disabled = []
+        for task in self.tasks.values():
+            if task.state in TERMINAL_TASK_STATES:
+                continue
+            binding_id = await self.task_allocation_binding(task)
+            if not binding_id and task.snapshot:
+                binding_id = task.snapshot.robot_binding_id
+            if not binding_id and task.state == "PLANNING":
+                binding_id = task.planning_robot_id
+            binding_id = binding_id or task.requested_robot_binding_id
+            if binding_id:
+                binding = await self.get_binding(task.customer_id, binding_id)
+                if binding and not binding["enabled"]:
+                    disabled.append(task.task_id)
+        return disabled
 
     async def get_request(self, customer_id, actor_id, key, operation="submit"):
         return self.request_keys.get((customer_id, actor_id, operation, key))

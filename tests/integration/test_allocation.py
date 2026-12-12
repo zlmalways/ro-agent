@@ -126,13 +126,13 @@ async def test_two_waiting_requests_cannot_both_acquire_or_plan(fleet, postgres_
     second = await submit_and_plan(service, USER, INPUT, 'second')
     assert second.state == 'QUEUED' and not second.plan_steps
     for index in (0, 1):
-        await service.dispatch_next('test-deployment')
+        await service._dispatch_pending(wait_for_send=True)
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frames['A'][index]['cmd_id'], state='succeeded'))
     assert (await service.get(USER, first.task_id)).state == 'SUCCEEDED'
     await asyncio.gather(service.schedule_pending('test-deployment'), service.schedule_pending('test-deployment'))
     assert service.planner.plan.await_count == 2
     assert (await slot(postgres_store)).task_id == second.task_id
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert len(frames['A']) == 3
 
 
@@ -141,12 +141,12 @@ async def test_unsent_preflight_failure_releases_but_unknown_send_retains(fleet,
     await connect('A')
     first = await submit_and_plan(service, USER, INPUT, 'first')
     await robot.handle(sessions['A'], dict(type='readiness', nav_server_ready=False))
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert (await service.get(USER, first.task_id)).state == 'BLOCKED'
     assert await slot(postgres_store) is None and not frames['A']
     await robot.handle(sessions['A'], dict(type='readiness', nav_server_ready=True))
     second = await submit_and_plan(service, USER, INPUT, 'second')
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     await robot.unregister(sessions['A'])
     assert (await service.get(USER, second.task_id)).reason_code == 'RESULT_UNKNOWN'
     assert (await slot(postgres_store)).task_id == second.task_id
@@ -212,7 +212,7 @@ async def test_binding_disabled_after_dispatch_check_releases_unsent_allocation(
         await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='test-binding'")
         return result
     service.preflight.check = disable_after_check
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     result = await service.get(USER, task.task_id)
     assert result.state == 'CANCELLED' and result.reason_code == 'ROBOT_DISABLED'
     assert await slot(postgres_store) is None
@@ -232,7 +232,7 @@ async def test_check_failure_after_prepared_commit_releases_allocation(fleet, po
             raise PreflightBlocked('READINESS_UNKNOWN')
         return await check(*args, **kwargs)
     service.preflight.check = fails_second
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     result = await service.get(USER, task.task_id)
     assert result.state == 'BLOCKED' and result.reason_code == 'READINESS_UNKNOWN'
     assert result.result_summary[0]['dispatch_state'] == 'PREPARED'
@@ -250,6 +250,6 @@ async def test_cancel_during_dispatch_check_cannot_be_overwritten_by_binding_cha
         await postgres_store.pool.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='test-binding'")
         return result
     service.preflight.check = cancel_then_disable
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert (await service.get(USER, task.task_id)).state == 'CANCELLED'
     assert await slot(postgres_store) is None and not any(frames.values())

@@ -57,7 +57,7 @@ async def test_unavailable_provider_never_creates_executable_task(persisted_serv
     service.planner = OpenAICompatiblePlanner(None, client=None, max_response_bytes=4096)
     with pytest.raises(DependencyUnavailable):
         await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert robot.sent == []
 
 

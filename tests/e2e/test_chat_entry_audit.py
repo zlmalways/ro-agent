@@ -98,7 +98,7 @@ async def test_open_execution_evidence_survives_status_polling(dashboard):
     page, service, _ = dashboard
     await submit(page, '查看机器人反馈依据')
     identifier = await page.locator('#task-id').text_content()
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     details = page.locator('#results details').first
     await details.locator('summary').click()
     for _ in range(2):

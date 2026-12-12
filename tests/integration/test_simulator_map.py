@@ -33,7 +33,7 @@ async def test_map_load_result_is_saved_and_changed_map_cannot_run_old_plan(flee
     simulated.map_name='map-B（模拟）'
     await robot.handle(sessions['A'],simulated.readiness())
     assert list((await resources.snapshot(USER,'test-binding')).waypoints)==['test-table']
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     blocked=await service.get(USER,planned.task_id)
     assert blocked.state=='BLOCKED' and blocked.reason_code=='RESOURCE_VERSION_CHANGED'
     assert not frames['A'] and not blocked.result_summary

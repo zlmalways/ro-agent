@@ -171,11 +171,11 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
     service.planner.value = plan("书房书桌", "place-file")
     active = await create("把文件夹送到书房", "active")
     assert active.state == "READY"
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     cmd = service.robot.sent[0]
     await service.on_robot_event(RobotEvent("receipt-one", owner.customer_id, cmd.robot_binding_id,
                                            cmd.dispatch_generation, cmd.command_id, "succeeded"))
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     current = service.robot.sent[-1]
     await service.on_robot_event(RobotEvent("receipt-running", owner.customer_id, current.robot_binding_id,
                                            current.dispatch_generation, current.command_id, "running"))
@@ -221,7 +221,7 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
                                            current.dispatch_generation, current.command_id, "succeeded"))
     service.policy.result = "allow"
     await service.schedule_pending("test-deployment")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     await expect(page.locator("#home-running")).to_contain_text("去冰箱旁拿水", timeout=10000)
     await expect(page.locator("#home-running")).not_to_contain_text("把文件夹送到书房")
 
@@ -339,7 +339,7 @@ async def test_late_poll_cannot_restore_cancelled_task_after_new_task(dashboard)
 async def test_unknown_execution_is_visible_without_resubmitting(dashboard):
     page, service, _ = dashboard
     await submit(page, "uncertain execution")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     await service.recover("test-deployment")
     await expect(page.locator("#results")).to_contain_text("执行结果未知")
     await expect(page.locator("#status")).not_to_have_text("已完成")
@@ -421,7 +421,7 @@ async def test_wav_inputs_reach_task_service(dashboard, source):
 async def test_running_task_cancelled_by_robot_ends_in_dashboard(dashboard):
     page, service, _ = dashboard
     await submit(page, "去冰箱拿一瓶水")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     cmd = service.robot.sent[0]
     await service.on_robot_event(RobotEvent("started", cmd.customer_id, cmd.robot_binding_id,
                                            cmd.dispatch_generation, cmd.command_id, "running"))
@@ -432,7 +432,7 @@ async def test_running_task_cancelled_by_robot_ends_in_dashboard(dashboard):
                                            cmd.dispatch_generation, cmd.command_id, "failed"))
     await expect(page.locator("#status")).to_have_text("已停止")
     await expect(page.locator("#results")).to_contain_text("机器人报告失败")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert len(service.robot.sent) == 1
 
 

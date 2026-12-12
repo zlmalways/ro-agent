@@ -60,7 +60,7 @@ async def test_slow_a_planning_does_not_hold_b_planning_or_dispatch(fleet):
         await connect('B')
         b = await submit_and_plan(service, USER, INPUT, 'fast-b')
         assert b.state == 'READY'
-        await asyncio.wait_for(service.dispatch_next('test-deployment'), 2)
+        await asyncio.wait_for(service._dispatch_pending(wait_for_send=True), 2)
         assert len(frames['B']) == 1 and not frames['A']
         assert (await service.get(USER, a.task_id)).state == 'PLANNING'
     finally:
@@ -82,7 +82,7 @@ async def test_slow_a_socket_does_not_hold_b_send_or_new_b_connection(fleet):
         frames['A'].append(frame)
     robot.sessions[(USER.customer_id, 'test-binding')] = replace(sessions['A'], send=slow)
     try:
-        await service.dispatch_next('test-deployment', wait_for_send=False)
+        await service._dispatch_pending(wait_for_send=False)
         await asyncio.wait_for(entered.wait(), 2)
         async def b_sent():
             while not frames['B']:
@@ -130,7 +130,7 @@ async def test_older_fixed_a_plan_does_not_block_b_or_steal_its_allocation(fleet
     assert b.plan_robot_binding_id == 'binding-b'
     assert (await service.get(USER, waiting_a.task_id)).plan_robot_binding_id == 'test-binding'
     # The old fixed-A waiter must not occupy A's dispatch-worker entry either.
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert len(frames['A']) == len(frames['B']) == 1
     assert (await service.get(USER, holding_a.task_id)).state == 'RUNNING'
 
@@ -143,7 +143,7 @@ async def test_customer_c_does_not_wait_for_customer_a(fleet):
     customer_c = replace(USER, customer_id='other-customer', actor_id='c-user')
     c = await submit_and_plan(service, customer_c, INPUT, 'c')
     assert c.plan_robot_binding_id == 'binding-c'
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert len(frames['A']) == len(frames['C']) == 1
     assert (await service.get(USER, a.task_id)).allocation_robot_binding_id == 'test-binding'
 
@@ -155,7 +155,7 @@ async def test_a_fault_does_not_block_b_next_step_or_release_b(fleet, postgres_s
     a = await submit_and_plan(service, USER, INPUT, 'a')
     await connect('B')
     b = await submit_and_plan(service, USER, INPUT, 'b')
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     a_command = frames['A'][0]['cmd_id']
     if fault == 'cancel':
         view = await service.get(USER, a.task_id)
@@ -174,14 +174,14 @@ async def test_a_fault_does_not_block_b_next_step_or_release_b(fleet, postgres_s
         assert (await service.get(USER, a.task_id)).reason_code == 'COMMAND_TIMEOUT'
     else:
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=a_command, state='succeeded'))
-        await service.dispatch_next('test-deployment')
+        await service._dispatch_pending(wait_for_send=True)
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frames['A'][1]['cmd_id'], state='succeeded'))
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=a_command, state='failed'))
         assert (await service.get(USER, a.task_id)).result_disputed
     a_count = len(frames['A'])
     assert (await service.get(USER, b.task_id)).allocation_robot_binding_id == 'binding-b'
     await robot.handle(sessions['B'], dict(type='cmd_status', cmd_id=frames['B'][0]['cmd_id'], state='succeeded'))
-    await asyncio.gather(*(service.dispatch_next('test-deployment') for _ in range(3)))
+    await asyncio.gather(*(service._dispatch_pending(wait_for_send=True) for _ in range(3)))
     assert len(frames['A']) == a_count and len(frames['B']) == 2
     await robot.handle(sessions['B'], dict(type='cmd_status', cmd_id=frames['B'][1]['cmd_id'], state='succeeded'))
     assert (await service.get(USER, b.task_id)).state == 'SUCCEEDED'
@@ -206,7 +206,7 @@ async def test_a_execution_restriction_remains_enforced_without_stopping_b(fleet
         async def policy(context, plan, approvals):
             return 'deny' if plan.plan_id == a.plan_id else await original(context, plan, approvals)
         service.policy.evaluate = policy
-    await service.dispatch_next('test-deployment')
+    await service.schedule_and_dispatch(postgres_store.deployment_id)
     result = await service.get(USER, a.task_id)
     assert result.state == ('CANCELLED' if restriction == 'disabled' else 'BLOCKED')
     if restriction == 'disabled':
@@ -234,7 +234,7 @@ async def test_background_failure_is_saved_and_not_erased_by_successful_scans(fl
     try:
         await asyncio.wait_for(entered.wait(), 2)
         await connect('B')
-        b = await service.submit(USER, INPUT, 'b')
+        b = await service.submit(USER, replace(INPUT, requested_robot_binding_id='binding-b'), 'b')
         async with asyncio.timeout(3):
             while not frames['B']:
                 await asyncio.sleep(0.01)
@@ -278,7 +278,7 @@ async def test_close_without_execution_enabled_cancels_model_and_frees_unsent_al
 
 async def test_old_scan_cannot_cancel_newly_started_valid_b_planning(fleet):
     from contextlib import asynccontextmanager
-    service, _, _, _, _, _, connect = fleet
+    service, _, _, _, _, frames, connect = fleet
     await connect('A')
     await submit_and_plan(service, USER, INPUT, 'a')
     b = await service.submit(USER, INPUT, 'b')
@@ -293,13 +293,13 @@ async def test_old_scan_cannot_cancel_newly_started_valid_b_planning(fleet):
         nonlocal paused
         scanned = False
         async with original_uow() as tx:
-            original_list = tx.list_tasks
+            original_list = tx.list_pending_task_ids
             async def listing():
                 nonlocal scanned
                 tasks = await original_list()
                 scanned = True
                 return tasks
-            tx.list_tasks = listing
+            tx.list_pending_task_ids = listing
             yield tx
         if scanned and not paused:
             paused = True
@@ -314,7 +314,7 @@ async def test_old_scan_cannot_cancel_newly_started_valid_b_planning(fleet):
     stale = asyncio.create_task(service.schedule_pending('test-deployment', wait_for_plan=False))
     try:
         await asyncio.wait_for(old_scan.wait(), 2)
-        await service.schedule_pending('test-deployment', task_id=b.task_id, wait_for_plan=False)
+        planning = asyncio.create_task(service.schedule_pending('test-deployment', task_id=b.task_id))
         await asyncio.wait_for(model_entered.wait(), 2)
         resume_scan.set()
         await asyncio.wait_for(stale, 2)
@@ -322,8 +322,13 @@ async def test_old_scan_cannot_cancel_newly_started_valid_b_planning(fleet):
             await service.schedule_pending('test-deployment', wait_for_plan=False)
         assert (await service.get(USER, b.task_id)).state == 'PLANNING'
         finish_model.set()
-        await service.schedule_pending('test-deployment', task_id=b.task_id)
-        assert (await service.get(USER, b.task_id)).state == 'READY'
+        await asyncio.wait_for(planning, 2)
+        running = await service.get(USER, b.task_id)
+        assert running.state == 'RUNNING' and running.plan_robot_binding_id == 'binding-b'
+        assert len(frames['B']) == 1
+        assert frames['B'][0]['cmd_id'] == running.result_summary[0]['command_id']
+        await service._dispatch_pending(wait_for_send=True)
+        assert len(frames['B']) == 1
     finally:
         resume_scan.set()
         finish_model.set()
@@ -367,10 +372,10 @@ async def test_close_during_socket_send_keeps_unknown_without_retry(fleet):
         entered.set()
         await asyncio.Event().wait()
     robot.sessions[(USER.customer_id, 'test-binding')] = replace(sessions['A'], send=stalled)
-    await service.dispatch_next('test-deployment', wait_for_send=False)
+    await service._dispatch_pending(wait_for_send=False)
     await asyncio.wait_for(entered.wait(), 2)
     await asyncio.wait_for(service.close_work(), 2)
     view = await service.get(USER, a.task_id)
     assert view.reason_code == 'RESULT_UNKNOWN' and view.allocation_robot_binding_id == 'test-binding'
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert len(frames['A']) == 1 and not service._dispatches

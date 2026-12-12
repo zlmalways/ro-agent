@@ -30,9 +30,7 @@ async def test_runtime_retries_scanning_after_dependency_failure():
             pass
         async def expire_commands(self, deployment_id):
             pass
-        async def schedule_pending(self, deployment_id, *, wait_for_plan):
-            pass
-        async def dispatch_next(self, deployment_id, *, wait_for_send):
+        async def schedule_and_dispatch(self, deployment_id):
             self.calls += 1
             if self.calls == 1:
                 raise DependencyUnavailable("test resources temporarily unavailable")
@@ -80,10 +78,7 @@ async def test_runtime_recovers_after_database_connection_probe_succeeds():
         async def expire_commands(self, deployment_id):
             pass
 
-        async def schedule_pending(self, deployment_id, *, wait_for_plan):
-            pass
-
-        async def dispatch_next(self, deployment_id, *, wait_for_send):
+        async def schedule_and_dispatch(self, deployment_id):
             self.calls += 1
             if self.calls == 1:
                 raise ConnectionError("database connection lost")
@@ -122,11 +117,8 @@ async def test_runtime_stops_after_five_database_probe_failures():
         async def expire_commands(self, deployment_id):
             pass
 
-        async def schedule_pending(self, deployment_id, *, wait_for_plan):
+        async def schedule_and_dispatch(self, deployment_id):
             raise ConnectionError("database connection lost")
-
-        async def dispatch_next(self, deployment_id, *, wait_for_send):
-            pass
 
     owner = OwnerFixture()
     service = ServiceFixture()

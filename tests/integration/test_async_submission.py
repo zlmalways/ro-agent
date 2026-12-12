@@ -40,7 +40,7 @@ async def test_http_accepts_and_cancels_before_slow_model_returns(persisted_serv
         finally:
             release.set()
             await planning
-        await service.dispatch_next('test-deployment')
+        await service._dispatch_pending(wait_for_send=True)
         final = await service.get(USER, accepted['task_id'])
         assert final.state == 'CANCELLED' and final.plan_id is None
         assert robot.sent == []

@@ -16,7 +16,7 @@ async def start(fleet, receipt='running'):
     service, robot, _, _, sessions, frames, connect = fleet
     await connect('A')
     task = await submit_and_plan(service, USER, INPUT, 'ordinary-report')
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     command = frames['A'][0]
     if receipt:
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=command['cmd_id'], state=receipt))
@@ -49,7 +49,7 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
         patch.setattr(resources, 'snapshot', report_between_snapshot_and_validation)
         for _ in range(10):
             await robot.handle(sessions['A'], frame)
-            await service.dispatch_next('test-deployment')
+            await service._dispatch_pending(wait_for_send=True)
             assert await service.get(USER, task.task_id) == before
             assert len(frames['A']) == 1
     row = await postgres_store.pool.fetchrow(
@@ -61,7 +61,7 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
     assert observations[field]['connection_generation'] == sessions['A'].generation
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=first['cmd_id'], state='succeeded'))
     await robot.handle(sessions['A'], dict(type='readiness', busy=False))
-    await asyncio.gather(*(service.dispatch_next('test-deployment') for _ in range(3)))
+    await asyncio.gather(*(service._dispatch_pending(wait_for_send=True) for _ in range(3)))
     assert len(frames['A']) == 2 and frames['A'][1]['skill'] == 'vla_skill'
     assert frames['A'][1]['cmd_id'] != first['cmd_id']
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frames['A'][1]['cmd_id'], state='succeeded'))
@@ -85,10 +85,10 @@ async def test_newest_state_is_checked_after_current_command_finishes(fleet, pos
         values = {'navigation': {'nav_server_ready': False}, 'brain': {'brain_server_ready': False},
                   'place': {'waypoint_names': ['different']}, 'skill': {'brain_skills': []}}
         await robot.handle(sessions['A'], dict(type='readiness', **values[restriction]))
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     assert (await service.get(USER, task.task_id)).state == 'RUNNING'
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=first['cmd_id'], state='succeeded'))
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     blocked = await service.get(USER, task.task_id)
     assert blocked.state == 'BLOCKED' and blocked.reason_code
     if restriction in {'navigation', 'brain', 'expired'}:
@@ -104,7 +104,7 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
     service, robot, _, _, sessions, frames, _ = fleet
     task, first = await start(fleet)
     await robot.handle(sessions['A'], dict(type='readiness', busy=True))
-    await service.dispatch_next('test-deployment')
+    await service._dispatch_pending(wait_for_send=True)
     if fault == 'cancel':
         current = await service.get(USER, task.task_id)
         await service.cancel(USER, task.task_id, current.version, 'stop')
@@ -118,7 +118,7 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
             "UPDATE ra_robot_bindings SET enabled=false,version=version+1 WHERE binding_id='test-binding'")
     else:
         await robot.handle(sessions['A'], dict(type='hello', robot_id='test-robot', busy_cmd_id='unknown-command'))
-    await service.dispatch_next('test-deployment')
+    await service.schedule_and_dispatch(postgres_store.deployment_id)
     result = await service.get(USER, task.task_id)
     expected = {'cancel': ('CANCELLED', ''), 'disconnect': ('CANCELLED', 'COMMAND_CONNECTION_LOST'),
                 'disabled': ('CANCELLED', 'ROBOT_DISABLED'), 'unknown_command': ('BLOCKED', 'UNTRACKED_EXECUTION')}
@@ -135,27 +135,23 @@ async def test_old_scan_cannot_recheck_a_command_already_sent(fleet, monkeypatch
     await connect('A')
     task = await submit_and_plan(service, USER, INPUT, 'old-scan')
     entered, resume = asyncio.Event(), asyncio.Event()
-    original_uow, scan_number = service.store.system_unit_of_work, 0
+    original_uow = service.store.system_unit_of_work
 
     @asynccontextmanager
     async def pause_old_scan():
-        nonlocal scan_number
         scanned = False
         async with original_uow() as tx:
-            original_list = tx.list_tasks
+            original_list = tx.list_dispatch_tasks
             async def listing():
                 nonlocal scanned
                 result = await original_list()
                 scanned = True
                 return result
-            tx.list_tasks = listing
+            tx.list_dispatch_tasks = listing
             yield tx
         if scanned and asyncio.current_task().get_name() == 'old-report-scan':
-            scan_number += 1
-            # First list checks disabled robots. Second list is the actual scan.
-            if scan_number == 2:
-                entered.set()
-                await resume.wait()
+            entered.set()
+            await resume.wait()
 
     read = resources.snapshot
     async def report_during_read(*args, **kwargs):
@@ -165,10 +161,10 @@ async def test_old_scan_cannot_recheck_a_command_already_sent(fleet, monkeypatch
 
     with monkeypatch.context() as patch:
         patch.setattr(service.store, 'system_unit_of_work', pause_old_scan)
-        old = asyncio.create_task(service.dispatch_next('test-deployment'), name='old-report-scan')
+        old = asyncio.create_task(service._dispatch_pending(wait_for_send=True), name='old-report-scan')
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            await service.dispatch_next('test-deployment')
+            await service._dispatch_pending(wait_for_send=True)
             assert len(frames['A']) == 1
             before = await service.get(USER, task.task_id)
             assert before.state == 'RUNNING'

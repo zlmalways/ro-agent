@@ -7,12 +7,68 @@ from dataclasses import replace
 import asyncpg
 import pytest
 
-from robot_agent.domain.models import ConflictError, NotFoundError, Task, TaskInput, TrustedContext
+from robot_agent.domain.models import (
+    ConflictError, ContextSnapshot, NotFoundError, Plan, Task, TaskInput, TrustedContext,
+)
 
 
 pytestmark = pytest.mark.integration
 CONTEXT = TrustedContext("test-customer", "user", "test-user")
 INPUT = TaskInput("req-1", "web", "test: fetch cup", "")
+
+
+async def _store_task(tx, name, state, *, planned_for=None, requested=None, **flags):
+    task = Task(name, CONTEXT.customer_id, "user", CONTEXT.actor_id, "test", unit_id=name,
+                requested_robot_binding_id=requested)
+    await tx.insert_task(task)
+    if planned_for:
+        snapshot = ContextSnapshot(task.customer_id, planned_for, 1, frozenset(), {}, {}, {}, name, frozenset())
+        task = replace(task, plan=Plan(name, 1, (), name), snapshot=snapshot)
+    task = replace(task, state=state, version=2, **flags)
+    await tx.save_task(task)
+    return task
+
+
+async def test_pending_and_dispatch_queries_preserve_submission_order(postgres_store):
+    async with postgres_store.system_unit_of_work() as tx:
+        await _store_task(tx, "z-new", "RECEIVED")
+        await _store_task(tx, "z-waiting", "QUEUED", planned_for="test-binding")
+        await _store_task(tx, "a-needs-plan", "QUEUED")
+        await _store_task(tx, "planning", "PLANNING")
+        for state in ("READY", "RUNNING", "WAITING_APPROVAL", "WAITING_START", "PAUSED",
+                      "BLOCKED", "SUCCEEDED", "FAILED", "CANCELLED"):
+            await _store_task(tx, state, state, planned_for="test-binding")
+        for flag in ("cancel_requested", "result_disputed", "advancement_stopped"):
+            await _store_task(tx, flag, "RUNNING", planned_for="test-binding", **{flag: True})
+
+    async with postgres_store.system_unit_of_work() as tx:
+        assert await tx.list_pending_task_ids() == ["z-new", "a-needs-plan"]
+        assert not tx.loaded_versions
+        tasks = await tx.list_dispatch_tasks()
+        assert [task.task_id for task in tasks] == ["z-waiting", "READY", "RUNNING"]
+        assert set(tx.loaded_versions) == {task.task_id for task in tasks}
+
+
+async def test_disabled_query_uses_current_robot_and_excludes_finished_tasks(postgres_store):
+    async with postgres_store.system_unit_of_work() as tx:
+        await tx.connection.execute("""
+            INSERT INTO ra_robot_bindings (customer_id, binding_id, wire_robot_id, enabled)
+            VALUES ('test-customer', 'off', 'robot-off', false),
+                   ('other-customer', 'test-binding', 'other-robot', false)""")
+        await _store_task(tx, "requested", "RECEIVED", requested="off")
+        await _store_task(tx, "planning", "PLANNING", planning_robot_id="off", planning_generation=1)
+        await _store_task(tx, "approval", "WAITING_APPROVAL", planned_for="off")
+        await _store_task(tx, "other-target", "QUEUED", planned_for="test-binding", requested="off")
+        await _store_task(tx, "unassigned", "QUEUED")
+        for state in ("REPLIED", "SUCCEEDED", "FAILED", "CANCELLED"):
+            await _store_task(tx, state, state, requested="off")
+        await _store_task(tx, "skipped", "COMPLETED_WITH_SKIPS", requested="off", skipped_steps=("s1",))
+        held = await _store_task(tx, "held", "RUNNING", planned_for="test-binding")
+        await tx.claim_slot(postgres_store.deployment_id, held, replace(held.snapshot, robot_binding_id="off"))
+
+    async with postgres_store.system_unit_of_work() as tx:
+        assert await tx.list_disabled_task_ids() == ["requested", "planning", "approval", "held"]
+        assert not tx.loaded_versions
 
 
 async def test_request_key_idempotency(persisted_service, postgres_store):

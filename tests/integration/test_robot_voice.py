@@ -91,7 +91,7 @@ async def test_voice_segment_and_final_result_use_separate_command_connection(pe
                 assert first[2]["type"] == "audio"
                 await service.schedule_pending("test-deployment")
                 for _ in range(2):
-                    await service.dispatch_next("test-deployment")
+                    await service._dispatch_pending(wait_for_send=True)
                     command = json.loads(await asyncio.wait_for(command_ws.recv(), 3))
                     await command_ws.send(json.dumps({"type": "cmd_status", "cmd_id": command["cmd_id"], "state": "succeeded"}))
                     async with asyncio.timeout(3):

@@ -40,7 +40,7 @@ async def test_populated_v7_upgrade_preserves_history_and_allows_preplan_allocat
             ARRAY['move_to','vla_skill'],1)""")
         service, _, memory = build_service()
         view = await submit_and_plan(service, USER, TaskInput('legacy','web','去桌边',''), 'legacy')
-        await service.dispatch_next('test-deployment')
+        await service._dispatch_pending(wait_for_send=True)
         old = memory.tasks[view.task_id]
         async with store.unit_of_work(USER) as tx:
             await tx.insert_task(replace(old, version=1, plan=None, snapshot=None, commands=()))
@@ -101,7 +101,7 @@ async def test_v8_upgrade_preserves_active_evidence_or_rolls_back_atomically(pos
             ARRAY['move_to','vla_skill'],1)""")
         service, _, memory = build_service()
         view = await submit_and_plan(service, USER, TaskInput('legacy','web','go',''), 'legacy')
-        await service.dispatch_next('test-deployment')
+        await service._dispatch_pending(wait_for_send=True)
         old = memory.tasks[view.task_id]
         if kind == 'preplan':
             stored = replace(old, state='PLANNING', plan=None, snapshot=None, commands=(), version=1)

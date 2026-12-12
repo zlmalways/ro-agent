@@ -56,7 +56,7 @@ async def test_submit_clarify_approve_observe_result(persisted_service, tmp_path
                 await page.locator("#conversation").get_by_role("button", name="批准计划", exact=True).click()
                 await page.locator("#status").get_by_text("等待执行", exact=True).wait_for()
                 for step in ("move_to", "vla_skill"):
-                    await service.dispatch_next("test-deployment")
+                    await service._dispatch_pending(wait_for_send=True)
                     command = json.loads(await asyncio.wait_for(ws.recv(), 3))
                     assert command["skill"] == step
                     await ws.send(json.dumps({"type": "cmd_status", "cmd_id": command["cmd_id"], "state": "succeeded"}))
@@ -80,7 +80,7 @@ async def test_event_replay_after_lost_notification(persisted_service):
         first = await client.get(f"/api/robot-agent/tasks/{view.task_id}/events?after=0", headers={"Authorization": "Bearer test"})
         assert first.status_code == 200
         assert [event["seq"] for event in first.json()["events"]] == [1, 2, 3]
-        await service.dispatch_next("test-deployment")
+        await service._dispatch_pending(wait_for_send=True)
         replay = await client.get(f"/api/robot-agent/tasks/{view.task_id}/events?after=3", headers={"Authorization": "Bearer test"})
         assert replay.status_code == 200
         assert [event["event_type"] for event in replay.json()["events"]] == ["command_prepared", "dispatching", "send_observed"]

@@ -12,7 +12,7 @@ CONTEXT = TrustedContext("test-customer", "user", "test-user")
 async def test_cancel_waits_for_robot_terminal_status(persisted_service, terminal_state, outcome):
     service, robot = persisted_service
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     current = await service.get(CONTEXT, view.task_id)
     cancelled = await service.cancel(CONTEXT, view.task_id, current.version, "cancel-key")
     assert cancelled.state == "CANCEL_REQUESTED"
@@ -23,7 +23,7 @@ async def test_cancel_waits_for_robot_terminal_status(persisted_service, termina
     assert final.state == "CANCELLED"
     assert final.result_summary[0]["outcome"] == outcome
     assert not final.reason_code
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert len(robot.sent) == 1
 
 
@@ -43,7 +43,7 @@ async def test_queue_cancel_sends_no_robot_cancel(persisted_service):
     final = await service.cancel(CONTEXT, view.task_id, view.version, "cancel-key",
                                  expected_turn_id=view.turn_id, unstarted_plan_id=view.plan_id)
     assert final.state == "CANCELLED"
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert [command.task_id for command in robot.sent] == [first.turn_id]
 
 
@@ -55,7 +55,7 @@ async def test_dlv_cancel_write_uses_existing_wire_frame(persisted_service):
     service.robot = robot
     session, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     current = await service.get(CONTEXT, view.task_id)
     assert current.state == "RUNNING" and session.allocation.task_id == current.turn_id
     assert len(frames) == 1 and frames[0]["type"] == "command"

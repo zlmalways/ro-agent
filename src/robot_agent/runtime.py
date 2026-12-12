@@ -205,9 +205,7 @@ class Runtime:
                 try:
                     await self.service.expire_commands(self.deployment_id)
                     self.service.raise_background_error()
-                    await self.service.schedule_pending(self.deployment_id, wait_for_plan=False)
-                    self.service.raise_background_error()
-                    await self.service.dispatch_next(self.deployment_id, wait_for_send=False)
+                    await self.service.schedule_and_dispatch(self.deployment_id)
                 except (DependencyUnavailable, PreflightBlocked) as exc:
                     self.error = type(exc).__name__
                     logging.getLogger(__name__).warning("runtime dependency unavailable: %s", exc.reason)

@@ -30,7 +30,7 @@ async def test_current_deny_overrides_approval(persisted_service):
     approved = await service.decide(context, view.task_id, view.version, "approve", "decision-key",
         expected_turn_id=view.turn_id, plan_id=view.plan_id)
     service.policy.result = "deny"
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert robot.sent == []
     assert approved.plan_id == view.plan_id
 
@@ -43,7 +43,7 @@ async def test_revoked_approval_prevents_dispatch(persisted_service, postgres_st
     await service.decide(context, view.task_id, view.version, "approve", "decision-key",
         expected_turn_id=view.turn_id, plan_id=view.plan_id)
     await postgres_store.pool.execute("UPDATE ra_decisions SET revoked_at=$1 WHERE kind='approval'", datetime.now(timezone.utc))
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert robot.sent == []
 
 
@@ -58,7 +58,7 @@ async def test_changed_resource_blocks_without_replacing_planned_target(persiste
         return replace(await original(context, binding_id), waypoints={"test-table": "environment:v2:table"})
 
     service.resources.snapshot = changed_snapshot
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     result = await service.get(context, view.task_id)
     assert result.reason_code == "RESOURCE_VERSION_CHANGED"
     assert robot.sent == []
@@ -69,7 +69,7 @@ async def test_approval_cannot_clear_unknown_result(persisted_service):
     service, robot = persisted_service
     context = TrustedContext("test-customer", "user", "test-user")
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     await service.on_robot_disconnected({"customer_id": context.customer_id, "binding_id": "test-binding"}, 1)
     blocked = await service.get(context, view.task_id)
     with pytest.raises(ConflictError):

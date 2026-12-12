@@ -41,7 +41,7 @@ async def test_cancel_intent_survives_disconnect_and_replayed_success(persisted_
     service.robot = robot
     session, frames = await connect_session(robot)
     view = await submit_and_plan(service, USER, INPUT, "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     current = await service.get(USER, view.task_id)
     await service.cancel(USER, view.task_id, current.version, "cancel")
     command_id = frames[0]["cmd_id"]
@@ -49,7 +49,7 @@ async def test_cancel_intent_survives_disconnect_and_replayed_success(persisted_
     await service.recover("test-deployment")
     new_session, new_frames = await connect_session(robot, busy_cmd_id=command_id)
     await robot.handle(new_session, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     result = await service.get(USER, view.task_id)
     assert result.state == "CANCELLED"
     assert result.result_summary[0]["outcome"] == "SUCCEEDED"
@@ -94,13 +94,13 @@ async def test_prepared_approval_resumes_same_command_once(persisted_service, po
         return "allow" if calls == 1 else "require_confirmation"
 
     service.policy.evaluate = policy_changes
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     current = await service.get(USER, view.task_id)
     command_id = current.result_summary[0]["command_id"]
     assert current.result_summary[0]["dispatch_state"] == "PREPARED"
     await service.decide(USER, view.task_id, current.version, "approve", "approval-key",
         expected_turn_id=current.turn_id, plan_id=current.plan_id)
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert len(robot.sent) == 1
     assert robot.sent[0].command_id == command_id
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 1
@@ -137,7 +137,7 @@ async def test_latest_readiness_invalidates_physical_write(persisted_service, po
         return await original_send(command)
 
     robot.send = change_before_send
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert frames == []
 
 
@@ -155,7 +155,7 @@ async def test_latest_approval_revocation_invalidates_physical_write(persisted_s
         return await original_send(command)
 
     robot.send = revoke_before_send
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert frames == []
 
 
@@ -171,7 +171,7 @@ async def test_resource_version_change_during_write_check_invalidates_send(persi
                                         {"test-table": "changed mapping"}, ("test-survey:changed",))
         return result
     service.preflight.check = change_after_validation
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert frames == []
 
 
@@ -190,7 +190,7 @@ async def test_reconnect_during_prepared_check_requires_current_evidence(persist
             _, new_frames = await connect_session(robot)
         return result
     service.preflight.check = reconnect_after_preflight
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     command = await postgres_store.pool.fetchrow("SELECT dispatch_state FROM ra_commands")
     assert command["dispatch_state"] == "PREPARED"
     assert frames == new_frames == []
@@ -208,14 +208,14 @@ async def test_command_deadline_marks_unknown_and_keeps_slot(persisted_service, 
     service, robot = persisted_service
     service.command_timeout_seconds = 30
     view = await submit_and_plan(service, USER, INPUT, "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     robot.session.dispatch_started_at -= 60
     await service.expire_commands("test-deployment")
     result = await service.get(USER, view.task_id)
     assert result.reason_code == "COMMAND_TIMEOUT"
     assert result.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == view.task_id
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert len(robot.sent) == 1
 
 

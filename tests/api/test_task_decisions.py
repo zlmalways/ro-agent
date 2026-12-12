@@ -162,7 +162,7 @@ async def test_cancel_displayed_unstarted_plan(persisted_service, postgres_store
     body = {"expected_turn_id": displayed.turn_id, "expected_version": displayed.version,
             "unstarted_plan_id": displayed.interaction["cancel_unstarted_plan_id"]}
     assert body["unstarted_plan_id"] == target.plan_id
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     queued = await service.get(user, target.task_id)
     assert queued.state == "QUEUED" and queued.version > displayed.version
     history = await service.history(user, limit=10, before=None)
@@ -178,7 +178,7 @@ async def test_cancel_displayed_unstarted_plan(persisted_service, postgres_store
                 command = robot.sent[index]
                 await service.on_robot_event(RobotEvent(f"done-{index}", command.customer_id, command.robot_binding_id,
                                                         command.dispatch_generation, command.command_id, "succeeded"))
-                await service.dispatch_next("test-deployment")
+                await service._dispatch_pending(wait_for_send=True)
             running = await service.get(user, target.task_id)
             assert running.state == "RUNNING" and robot.sent[-1].task_id == target.turn_id
             for version in (displayed.version, running.version):

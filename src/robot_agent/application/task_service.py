@@ -446,10 +446,29 @@ class TaskService:
         except (DependencyUnavailable, PreflightBlocked):
             raise  # The precise provider/check failure was already saved.
 
-    async def schedule_pending(self, deployment_id, *, task_id=None, wait_for_plan=True):
-        if self._closing or not getattr(self.store, "write_available", True) or (self.ownership is not None and not await self.ownership.healthy()):
+    async def _can_schedule(self):
+        return (not self._closing and getattr(self.store, "write_available", True)
+                and (self.ownership is None or await self.ownership.healthy()))
+
+    async def _can_dispatch(self):
+        return self.queue_policy is not None and self.ownership is not None and await self._can_schedule()
+
+    async def schedule_and_dispatch(self, deployment_id):
+        """One background pass shares the disabled-robot scan, never the per-task checks."""
+        if not await self._can_schedule():
             return
         await self._abandon_disabled_tasks()
+        await self._schedule_pending(deployment_id, task_id=None, wait_for_plan=False)
+        self.raise_background_error()
+        await self._dispatch_pending(wait_for_send=False)
+
+    async def schedule_pending(self, deployment_id, *, task_id=None, wait_for_plan=True):
+        if not await self._can_schedule():
+            return
+        await self._abandon_disabled_tasks()
+        await self._schedule_pending(deployment_id, task_id=task_id, wait_for_plan=wait_for_plan)
+
+    async def _schedule_pending(self, deployment_id, *, task_id, wait_for_plan):
         await self._cancel_invalid_planning()
         if task_id is not None:
             identifiers = [task_id]
@@ -457,12 +476,10 @@ class TaskService:
             if self.queue_policy is None:
                 return
             async with self.store.system_unit_of_work() as tx:
-                tasks = await tx.list_tasks()
-            identifiers = [task.task_id for task in self.queue_policy.order(tasks)
-                           if task.plan is None and task.state in {"RECEIVED", "QUEUED"}]
+                identifiers = await tx.list_pending_task_ids()
         jobs = []
         for identifier in identifiers:
-            if self._closing or not getattr(self.store, "write_available", True) or (self.ownership is not None and not await self.ownership.healthy()):
+            if not await self._can_schedule():
                 break
             jobs.append(await self._schedule_task(identifier, deployment_id))
         if wait_for_plan:
@@ -980,10 +997,9 @@ class TaskService:
         await self.schedule_pending(self.store.deployment_id, task_id=changed.task_id, wait_for_plan=False)
         return await self.get(context, changed.conversation_id or changed.task_id)
 
-    async def dispatch_next(self, deployment_id, *, wait_for_send=True):
-        if self._closing or not getattr(self.store, "write_available", True) or self.queue_policy is None or self.ownership is None or not await self.ownership.healthy():
+    async def _dispatch_pending(self, *, wait_for_send):
+        if not await self._can_dispatch():
             return
-        await self._abandon_disabled_tasks()
         jobs = []
         for task in await self._dispatch_candidates():
             key = (task.customer_id, task.snapshot.robot_binding_id)
@@ -998,9 +1014,7 @@ class TaskService:
 
     async def _dispatch_candidates(self):
         async with self.store.system_unit_of_work() as tx:
-            tasks = [task for task in self.queue_policy.order(await tx.list_tasks())
-                     if task.state in {"READY", "QUEUED", "RUNNING"} and task.plan and task.snapshot
-                     and not (task.cancel_requested or task.result_disputed or task.advancement_stopped)]
+            tasks = self.queue_policy.order(await tx.list_dispatch_tasks())
             targets = {}
             for task in tasks:
                 targets.setdefault(task.customer_id, set()).add(task.snapshot.robot_binding_id)
@@ -1595,10 +1609,9 @@ class TaskService:
     async def _abandon_disabled_tasks(self):
         # Scope by durable allocation or plan, never by the robot currently online.
         async with self.store.system_unit_of_work() as tx:
-            for original in await tx.list_tasks():
-                if original.state not in TERMINAL_TASK_STATES:
-                    task = await tx.load_task(original.task_id, for_update=True)
-                    await self._abandon_if_disabled(tx, task)
+            for task_id in await tx.list_disabled_task_ids():
+                task = await tx.load_task(task_id, for_update=True)
+                await self._abandon_if_disabled(tx, task)
 
     async def _abandon_if_disabled(self, tx, task):
         if task.state in TERMINAL_TASK_STATES:

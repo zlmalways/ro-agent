@@ -58,7 +58,7 @@ async def test_stale_connection_does_not_update(ws_robot, postgres_store):
     service, robot = ws_robot
     old, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     command_id = frames[0]["cmd_id"]
     current, _ = await connect_session(robot, busy_cmd_id=command_id)
     await robot.handle(old, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
@@ -72,7 +72,7 @@ async def test_only_current_lock_owner_can_stop_its_command(ws_robot):
     old, _ = await connect_session(robot, busy=False)
     current, frames = await connect_session(robot, busy=False)
     first = await submit_and_plan(service, CONTEXT, TaskInput("first", "web", "test", ""), "first")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     command = current.execution.commands[-1]
     assert command.task_id == first.turn_id and frames[-1]["cmd_id"] == command.command_id
     assert not (await robot.cancel(replace(command, dispatch_generation=old.generation))).sent
@@ -80,7 +80,7 @@ async def test_only_current_lock_owner_can_stop_its_command(ws_robot):
     assert frames[-1] == {"type": "cancel", "cmd_id": command.command_id}
     await robot.handle(current, {"type":"cmd_status", "cmd_id":command.command_id, "state":"succeeded"})
     assert current.allocation.task_id == command.task_id
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     last = current.execution.commands[-1]
     assert last.command_id != command.command_id
     count = len(frames)
@@ -92,7 +92,7 @@ async def test_only_current_lock_owner_can_stop_its_command(ws_robot):
     assert (await robot.cancel(command)).reason_code == "ALLOCATION_LOST"
     assert len(frames) == count
     await submit_and_plan(service, CONTEXT, TaskInput("second", "web", "test", ""), "second")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     count = len(frames)
     assert current.allocation.task_id != command.task_id
     assert (await robot.cancel(command)).reason_code == "ALLOCATION_LOST"
@@ -137,7 +137,7 @@ async def test_rejected_disconnect_write_retains_original_command(ws_robot, post
     service, robot = ws_robot
     session, frames = await connect_session(robot, busy=False)
     old = await submit_and_plan(service, CONTEXT, TaskInput("old", "web", "first", ""), "old")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     command, = frames
     await postgres_store.pool.execute("""
         CREATE FUNCTION test_refuse_disconnect() RETURNS trigger LANGUAGE plpgsql AS $body$
@@ -163,7 +163,7 @@ async def test_rejected_disconnect_write_retains_original_command(ws_robot, post
         if not reconnect_before_retry:
             await connect_session(robot, busy=False)
         new = await submit_and_plan(service, CONTEXT, TaskInput("new", "web", "next", ""), "new")
-        await service.dispatch_next("test-deployment")
+        await service._dispatch_pending(wait_for_send=True)
         await asyncio.wait_for(asyncio.gather(*robot.cleanup_jobs), 5)
         assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == new.turn_id
     finally:
@@ -199,7 +199,7 @@ async def test_cross_customer_cmd_rejected(ws_robot, postgres_store):
     service, robot = ws_robot
     owner, frames = await connect_session(robot, busy=False)
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     await postgres_store.pool.execute("""INSERT INTO ra_robot_bindings (customer_id,binding_id,wire_robot_id,enabled)
         VALUES ('other-customer','other-binding','other-robot',true)""")
     other = await robot.register({"customer_id": "other-customer", "binding_id": "other-binding", "wire_robot_id": "other-robot"},
@@ -225,7 +225,7 @@ async def test_unknown_busy_isolates(ws_robot, postgres_store):
     assert await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings") == "UNTRACKED_EXECUTION"
     await robot.handle(session, {"type": "readiness", "busy": False, "nav_server_ready": True})
     view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert frames == []
     assert (await service.get(CONTEXT, view.task_id)).result_summary == ()
     assert await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings") == "UNTRACKED_EXECUTION"
@@ -274,7 +274,7 @@ async def test_authenticated_robot_ws_uses_single_read_loop(ws_robot):
             await ws.send(json.dumps({**HELLO, "busy": False}))
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
             view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
-            await service.dispatch_next("test-deployment")
+            await service._dispatch_pending(wait_for_send=True)
             command = json.loads(await asyncio.wait_for(ws.recv(), 5))
             assert command["type"] == "command"
             await ws.send(json.dumps({"type": "cmd_status", "cmd_id": command["cmd_id"], "state": "succeeded"}))
@@ -299,7 +299,7 @@ async def test_connection_loss_without_receipt_does_not_repeat_or_start_next_tas
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
             first = await submit_and_plan(service, CONTEXT, TaskInput("req1", "web", "first", ""), "first")
             second = await submit_and_plan(service, CONTEXT, TaskInput("req2", "web", "second", ""), "second")
-            await service.dispatch_next("test-deployment")
+            await service._dispatch_pending(wait_for_send=True)
             command = json.loads(await asyncio.wait_for(ws.recv(), 5))
             assert command["skill"] == "move_to"
 
@@ -310,7 +310,7 @@ async def test_connection_loss_without_receipt_does_not_repeat_or_start_next_tas
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["state"] == "ready"
             await ws.send(json.dumps({**HELLO, "busy_cmd_id": command["cmd_id"]}))
             assert json.loads(await asyncio.wait_for(ws.recv(), 5))["channel"] == "command"
-            await service.dispatch_next("test-deployment")
+            await service._dispatch_pending(wait_for_send=True)
             current = await service.get(CONTEXT, first.task_id)
             assert current.state == "CANCELLED" and current.reason_code == "COMMAND_CONNECTION_LOST"
             assert current.interaction["can_message"] and not current.interaction["can_resume_execution"]

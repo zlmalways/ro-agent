@@ -86,6 +86,6 @@ async def test_failed_openai_input_never_reaches_submit_or_robot(
     submit.assert_not_called()
     assert await postgres_store.pool.fetchval("SELECT state FROM ra_inputs") == "FAILED"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 0
-    await service.dispatch_next("test-deployment")
+    await service._dispatch_pending(wait_for_send=True)
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
     assert robot.sent == []
