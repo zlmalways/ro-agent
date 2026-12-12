@@ -138,6 +138,50 @@ async def test_formal_block_is_202_persisted_and_visible(configuration, postgres
                 await browser.close()
 
 
+async def test_browser_targets_b_with_a_online_and_next_turn_defaults_to_auto(configuration, postgres_store, tmp_path):
+    add_b(configuration)
+    async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
+        async with (robot_link(app, base) as a, robot_link(app, base, name='robot-b', token='device-b', binding='binding-b') as b,
+                    async_playwright() as pw):
+            browser = await pw.chromium.launch(channel='msedge')
+            try:
+                page = await browser.new_page(viewport={'width': 900, 'height': 740})
+                await page.goto(str(web.base_url))
+                await page.get_by_role('link', name='设置').click()
+                await page.get_by_label('访问凭据').fill('web')
+                await page.get_by_role('button', name='连接服务').click()
+                await expect(page.locator('#connection-status')).to_contain_text('已连接')
+                await page.locator('#sidebar-new').click()
+                await expect(page.locator('#target-label')).to_have_text('自动选择')
+                await page.locator('#target-trigger').click()
+                await expect(page.locator('#target-menu button')).to_have_count(3)
+                await page.locator('[data-robot-id="binding-b"]').click()
+                await page.locator('#goal').fill('去 B 的地点')
+                async with page.expect_request(lambda req: req.url.endswith('/messages') and req.method == 'POST') as sent:
+                    await page.locator('#send').click()
+                assert (await sent.value).post_data_json['requested_robot_binding_id'] == 'binding-b'
+                frame = json.loads(await asyncio.wait_for(b.recv(), 10))
+                assert frame['type'] == 'command' and frame['args'] == {'location': 'B的地点'}
+                await b.send(json.dumps(dict(type='cmd_status', cmd_id=frame['cmd_id'], state='succeeded')))
+                await expect(page.locator('#status')).to_have_text('已完成', timeout=10000)
+                await expect(page.locator('#target-trigger')).to_be_visible()
+                await expect(page.locator('#target-label')).to_have_text('自动选择')
+                await expect(page.locator('#conversation-history')).to_contain_text('指定机器人 binding-b')
+                assert len(prompts) == 1 and prompts[0]['waypoints'] == ['B的地点']
+                assert await postgres_store.pool.fetchval('SELECT requested_robot_binding_id FROM ra_tasks') == 'binding-b'
+                await page.locator('#target-trigger').click()
+                await page.locator('[data-robot-id="test-binding"]').click()
+                await page.locator('#goal').fill('回原点')
+                await a.close()
+                await expect(page.locator('#target-note')).to_contain_text('不可用')
+                await expect(page.locator('#send')).to_be_disabled()
+                await page.locator('#target-trigger').click()
+                await page.locator('#target-menu button').first.click()
+                await expect(page.locator('#send')).to_be_enabled()
+            finally:
+                await browser.close()
+
+
 async def test_formal_web_to_simulator_success_is_persisted(configuration, postgres_store, tmp_path):
     add_b(configuration)  # B is registered but offline throughout.
     class ObservedSimulator(Simulator):

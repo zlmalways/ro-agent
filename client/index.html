@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeepLeap · 机器人控制台</title>
-  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=task-refresh-3">
+  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=turn-robot-1">
 </head>
 <body>
   <aside class="rail">
@@ -115,7 +115,13 @@
         </div>
       </div>
       <div class="chat-footer">
-        <form id="submit-form" class="chat-composer"><p id="continuation-note" class="hint" hidden>继续在当前会话中输入。</p><label class="sr-only" for="goal">任务指令</label><textarea id="goal" rows="2" placeholder="描述你想让机器人做的事…" required></textarea><div class="composer-actions"><small>Enter 发送 · Shift + Enter 换行</small><button id="send" aria-label="发送消息" disabled>发送 ↑</button><button id="pause-planning" class="danger" type="button" aria-label="暂停规划" hidden>Ⅱ 暂停</button></div></form>
+        <form id="submit-form" class="chat-composer"><p id="continuation-note" class="hint" hidden>继续在当前会话中输入。</p><label class="sr-only" for="goal">任务指令</label><textarea id="goal" rows="2" placeholder="描述你想让机器人做的事…" required></textarea>
+          <div class="composer-actions">
+            <div id="target-anchor" class="target-anchor">
+              <button id="target-trigger" type="button" aria-controls="target-menu" aria-expanded="false"><span>执行机器人</span><strong id="target-label">自动选择</strong><i aria-hidden="true"></i></button>
+              <div id="target-menu" role="group" aria-label="选择本轮任务的机器人" hidden></div>
+            </div>
+            <small>Enter 发送 · Shift + Enter 换行</small><button id="send" aria-label="发送消息" disabled>发送 ↑</button><button id="pause-planning" class="danger" type="button" aria-label="暂停规划" hidden>Ⅱ 暂停</button></div><p id="target-note" class="hint" role="status" hidden></p></form>
         <div id="voice-input"><details><summary>语音输入</summary>
           <label>语音文件<input id="audio" type="file" accept="audio/wav,.wav"></label>
           <button id="audio-submit" class="quiet">上传语音任务</button> <button id="record" class="quiet">开始录音</button>

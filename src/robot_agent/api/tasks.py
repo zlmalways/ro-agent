@@ -2,7 +2,7 @@ import asyncio
 import json
 from dataclasses import asdict
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
@@ -36,12 +36,14 @@ async def submit(request: Request):
     except PermissionError:
         raise HTTPException(401, "UNAUTHENTICATED") from None
     body = await request.json()
-    if not isinstance(body, dict) or set(body) != {"text"} or not isinstance(body["text"], str):
+    if (not isinstance(body, dict) or set(body) - {"text", "requested_robot_binding_id"}
+            or not isinstance(body.get("text"), str)):
         raise HTTPException(422, "INVALID_TASK_INPUT")
     key = request.headers.get("idempotency-key", "")
     try:
-        view = await request.app.state.service.submit(context,
-                                                       request.app.state.inputs.text(request_id=key, text=body["text"]), key)
+        value = request.app.state.inputs.text(request_id=key, text=body["text"],
+                                              requested_robot_binding_id=body.get("requested_robot_binding_id"))
+        view = await request.app.state.service.submit(context, value, key)
     except ConflictError as exc:
         raise HTTPException(409, str(exc)) from None
     except PlanError as exc:
@@ -52,7 +54,7 @@ async def submit(request: Request):
 
 
 @router.post("/api/robot-agent/tasks/audio", status_code=202)
-async def submit_audio(request: Request, audio: UploadFile = File(...)):
+async def submit_audio(request: Request, audio: UploadFile = File(...), requested_robot_binding_id: str | None = Form(None)):
     auth = request.headers.get("authorization", "")
     if not auth.startswith("Bearer "):
         raise HTTPException(401, "UNAUTHENTICATED")
@@ -63,7 +65,7 @@ async def submit_audio(request: Request, audio: UploadFile = File(...)):
     key = request.headers.get("idempotency-key", "")
     try:
         view = await request.app.state.inputs.audio(context, await audio.read(request.app.state.inputs.max_audio_bytes + 1),
-                                                    audio.content_type or "", key)
+                                                    audio.content_type or "", key, requested_robot_binding_id=requested_robot_binding_id)
     except DependencyUnavailable as exc:
         raise HTTPException(503, str(exc)) from None
     except PlanError as exc:
@@ -158,6 +160,7 @@ class CancelInput(BaseModel):
 class MessageInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str
+    requested_robot_binding_id: str | None = None
 
 
 class ExecutionControlInput(BaseModel):
@@ -202,7 +205,8 @@ async def task_message(task_id: str, body: MessageInput, request: Request):
     context = await web_context(request)
     try:
         value = request.app.state.inputs.text(
-            request_id=request.headers.get("idempotency-key", ""), text=body.text)
+            request_id=request.headers.get("idempotency-key", ""), text=body.text,
+            requested_robot_binding_id=body.requested_robot_binding_id)
         view = await request.app.state.service.message(
             context, task_id, value, request.headers.get("idempotency-key", ""))
     except PermissionError:
@@ -219,14 +223,15 @@ async def task_message(task_id: str, body: MessageInput, request: Request):
 
 
 @router.post("/api/robot-agent/tasks/{task_id}/messages/audio", status_code=202)
-async def conversation_audio(task_id: str, request: Request, audio: UploadFile = File(...)):
+async def conversation_audio(task_id: str, request: Request, audio: UploadFile = File(...),
+                             requested_robot_binding_id: str | None = Form(None)):
     from .resources import web_context
     context = await web_context(request)
     try:
         view = await request.app.state.inputs.audio(
             context, await audio.read(request.app.state.inputs.max_audio_bytes + 1),
             audio.content_type or "", request.headers.get("idempotency-key", ""),
-            conversation_id=task_id)
+            conversation_id=task_id, requested_robot_binding_id=requested_robot_binding_id)
         return asdict(view)
     except NotFoundError:
         raise HTTPException(404, "NOT_FOUND") from None

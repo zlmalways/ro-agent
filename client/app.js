@@ -52,6 +52,7 @@ let pendingWrite = null,
 let submission = null;
 let conversationEntered = false, creatingConversation = false, creationRequest = null;
 let fleetSelection = null, fleetView = null, fleetError = '';
+let draftRobotId = null, targetMenuKey = '';
 let fleetStream = null, fleetReconnect = null;
 const fleetButtons = new Map();
 let fleetDetailKey = null;
@@ -108,6 +109,8 @@ function requestAction(path, payload) {
 function requestErrorReason(error) {
   if (typeof error.publicMessage === 'string' && /[\u3400-\u9fff]/.test(error.publicMessage)) return error.publicMessage;
   const reasons = {
+    REQUESTED_ROBOT_UNAVAILABLE:'所选机器人已不可用，请重新选择执行机器人。',
+    TURN_ROBOT_FIXED:'这条澄清回复属于原任务，请继续使用本轮选定的机器人。',
     APPROVAL_POLICY_UNAVAILABLE:'批准权限检查暂不可用，无法受理这次批准。',
     APPROVAL_DENIED:'当前用户无权批准这个任务。',
     APPROVAL_VALIDITY_UNAVAILABLE:'无法确认批准的有效期限。',
@@ -267,6 +270,8 @@ function stopRecording() {
 
 function blankTask() {
   selection++;
+  draftRobotId = null;
+  setTargetMenu(false);
   stopRecording();
   currentTask = null;
   conversationEntered = false;
@@ -310,7 +315,8 @@ function executionPauseMessage(task) {
 
 function taskRobots(view) {
   return '当前分配：' + (view.allocation_robot_binding_id || '当前未占用机器人') +
-    ' · 计划机器人：' + (view.plan_robot_binding_id || '尚未生成计划');
+    ' · 计划机器人：' + (view.plan_robot_binding_id || '尚未生成计划') +
+    (view.requested_robot_binding_id ? ' · 本轮指定：' + view.requested_robot_binding_id : '');
 }
 
 function taskRow(row) {
@@ -391,6 +397,75 @@ function canSendMessage(task) {
   return Boolean(task?.interaction?.can_message);
 }
 
+function availableTarget(robot) {
+  return robot?.connected && robot.enabled && !robot.isolation_reason && !robot.issues?.length;
+}
+
+function targetStatus(robot) {
+  if (robot.occupied || robot.busy === true) return '忙碌';
+  return robot.busy === false ? '空闲' : '忙闲未知';
+}
+
+function setTargetMenu(open) {
+  $('target-menu').hidden = !open;
+  $('target-trigger').setAttribute('aria-expanded', String(open));
+}
+
+function renderTargetOptions() {
+  const menu = $('target-menu');
+  if (menu.hidden) return;
+  const robots = fleetError ? [] : Array.from(fleetView?.robots.values() || []).filter(availableTarget);
+  const options = [[null, '自动选择', '按平台现有规则选择机器人', ''],
+    ...robots.map(robot => [robot.binding_id, robot.wire_robot_id, robot.binding_id, targetStatus(robot)])];
+  const empty = fleetError || (!fleetView ? '正在读取机器人列表…' : '当前没有可选的在线机器人');
+  const key = JSON.stringify([draftRobotId, options, robots.length ? '' : empty]);
+  if (key === targetMenuKey) return;
+  targetMenuKey = key;
+  const focused = menu.contains(document.activeElement) ? document.activeElement.dataset.robotId : undefined;
+  menu.replaceChildren(...options.map(([id, title, subtitle, status]) => {
+    const option = node('button', '', 'target-option');
+    option.type = 'button';
+    option.dataset.robotId = id || '';
+    option.setAttribute('aria-pressed', String(draftRobotId === id));
+    const copy = node('span', '', 'target-copy');
+    copy.append(node('b', title), node('small', subtitle));
+    option.append(copy);
+    if (status) {
+      const label = node('span', status, 'target-status');
+      label.dataset.state = status;
+      option.append(label);
+    }
+    option.onclick = () => {
+      draftRobotId = id;
+      setTargetMenu(false);
+      updateControls();
+      $('target-trigger').focus();
+    };
+    return option;
+  }));
+  if (!robots.length) menu.append(node('small', empty, 'hint'));
+  if (focused !== undefined) {
+    (Array.from(menu.querySelectorAll('button')).find(row => row.dataset.robotId === focused) || menu.firstElementChild).focus();
+  }
+}
+
+function updateTargetControl(mayCompose) {
+  const fixed = currentTask?.state === 'NEEDS_CLARIFICATION';
+  const id = fixed ? currentTask.requested_robot_binding_id : draftRobotId;
+  const robot = id ? fleetView?.robots.get(id) : null;
+  const unavailable = Boolean(!fixed && id && (fleetError || !availableTarget(robot)));
+  $('target-anchor').hidden = !mayCompose;
+  $('target-trigger').disabled = !mayCompose || fixed;
+  $('target-label').textContent = robot?.wire_robot_id || id || '自动选择';
+  const note = unavailable ? '所选机器人当前不可用，请重新选择。' :
+    (id && robot && targetStatus(robot) === '忙碌') ? '执行时若仍忙碌，本轮将等待这台机器人空闲。' : '';
+  $('target-note').textContent = note;
+  $('target-note').hidden = !mayCompose || !note;
+  if (!mayCompose || fixed) setTargetMenu(false);
+  else renderTargetOptions();
+  return !unavailable;
+}
+
 function updateControls() {
   const pending = submission?.ticket === selection;
   const task = currentTask;
@@ -398,6 +473,7 @@ function updateControls() {
   const phase = pending ? 'planning' : task?.interaction?.phase || 'unavailable';
   const planning = phase === 'planning';
   const mayCompose = inConversation && canSendMessage(task) && !pending && !writing && !creatingConversation;
+  const targetReady = updateTargetControl(mayCompose);
   $('submit-form').hidden = !inConversation;
   $('submit-form').classList.toggle('is-disabled', !mayCompose);
   $('goal').disabled = !mayCompose;
@@ -409,7 +485,7 @@ function updateControls() {
     phase === 'executing' ? '任务执行中…' :
     planning ? 'Agent 正在规划…' : '在当前会话中输入…';
   $('send').hidden = planning;
-  $('send').disabled = !credential || !mayCompose || !$('goal').value.trim();
+  $('send').disabled = !credential || !mayCompose || !targetReady || !$('goal').value.trim();
   $('pause-planning').hidden = !inConversation || !planning;
   $('pause-planning').disabled = pending ? Boolean(submission.stopRequested || submission.unconfirmed) :
     !canStop(task) || !task?.interaction?.can_pause;
@@ -418,8 +494,8 @@ function updateControls() {
   $('continuation-note').hidden = !mayCompose || !task?.turn_id;
   // Retain the original first-message voice entry; it submits to this conversation.
   $('voice-input').hidden = !inConversation || Boolean(task?.turn_id) || pending;
-  $('audio-submit').disabled = !credential || !mayCompose;
-  if (!recording) $('record').disabled = !credential || !mayCompose;
+  $('audio-submit').disabled = !credential || !mayCompose || !targetReady;
+  if (!recording) $('record').disabled = !credential || !mayCompose || !targetReady;
   $('chat-access-note').hidden = Boolean(credential);
   for (const id of ['new-task', 'sidebar-new', 'compose', 'followup-new']) $(id).disabled = creatingConversation;
   $('answer-form').hidden = true;
@@ -728,6 +804,7 @@ function renderFleetRows(ids) {
 }
 
 function renderFleet(ids = new Set([...fleetButtons.keys(), ...(fleetView?.robots.keys() || [])]), detailChanged = true) {
+  if (page === 'chat') { updateControls(); return; }
   renderFleetRows(ids);
   if (!detailChanged) return;
   const detail = selectedFleetDetail();
@@ -793,7 +870,7 @@ function selectFleetRobot(bindingId) {
 }
 
 async function watchFleet() {
-  if (!credential || !['home', 'robots'].includes(page)) return;
+  if (!credential || !['home', 'robots', 'chat'].includes(page)) return;
   stopFleetStream();
   const control = new AbortController();
   fleetStream = control;
@@ -892,7 +969,7 @@ function navigate() {
   conversation(page === 'chat', false);
   updateControls();
   if (page === 'home' && credential) board.load();
-  if (page === 'robots' || page === 'home') {
+  if (page === 'robots' || page === 'home' || page === 'chat') {
     if (credential) {
       renderFleet();
       if (!fleetStream && !fleetReconnect) watchFleet();
@@ -1073,7 +1150,8 @@ function renderMessages(view) {
       return item;
     }
     const item = node('div', '', 'conversation-message user-message');
-    item.append(node('div', message.content || ''), node('small', '用户'));
+    const target = message.message_kind === 'user_text' && message.requested_robot_binding_id;
+    item.append(node('div', message.content || ''), node('small', target ? '用户 · 指定机器人 ' + target : '用户'));
     return item;
   }));
 }
@@ -1161,6 +1239,7 @@ async function acceptSubmission(view, attempt) {
   board.observe(view, true);
   rememberTask(view, true);
   if (showReply) {
+    draftRobotId = null;
     if ($('goal').value.trim() === attempt.goal) $('goal').value = '';
     $('error').textContent = ''; renderConversation(view);
   }
@@ -1232,6 +1311,13 @@ async function write(path, payload, audioFile, fromBoard = false) {
   }
   const isSubmission = /^\/tasks\/[^/]+\/messages(?:\/audio)?$/.test(path);
   if (isSubmission && (!currentTask || !canSendMessage(currentTask) || submission?.ticket === selection)) return;
+  if (isSubmission && draftRobotId && currentTask.state !== 'NEEDS_CLARIFICATION') {
+    if (fleetError || !availableTarget(fleetView?.robots.get(draftRobotId))) {
+      $('error').textContent = '所选机器人当前不可用，请重新选择。';
+      return;
+    }
+    payload = {...payload, requested_robot_binding_id: draftRobotId};
+  }
   const operation = requestAction(path, payload);
   if (operation && (!operation.key || actionAttempts.has(operation.key))) {
     updateControls();
@@ -1271,6 +1357,7 @@ async function write(path, payload, audioFile, fromBoard = false) {
     if (audioFile) {
       body = new FormData();
       body.append('audio', audioFile);
+      if (payload?.requested_robot_binding_id) body.append('requested_robot_binding_id', payload.requested_robot_binding_id);
     } else {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(payload);
@@ -1469,6 +1556,24 @@ async function newTask() {
   }
 }
 $('new-task').onclick = $('sidebar-new').onclick = $('followup-new').onclick = newTask;
+$('target-trigger').onclick = () => {
+  setTargetMenu($('target-menu').hidden);
+  renderTargetOptions();
+  if (!$('target-menu').hidden) $('target-menu').querySelector('[aria-pressed=true]')?.focus();
+};
+document.addEventListener('click', event => {
+  if (!$('target-anchor').contains(event.target)) setTargetMenu(false);
+});
+$('target-anchor').onfocusout = event => {
+  if (event.relatedTarget && !$('target-anchor').contains(event.relatedTarget)) setTargetMenu(false);
+};
+$('target-anchor').onkeydown = event => {
+  if (event.key === 'Escape' && !$('target-menu').hidden) {
+    event.stopPropagation();
+    setTargetMenu(false);
+    $('target-trigger').focus();
+  }
+};
 $('goal').oninput = updateControls;
 $('refresh-task').onclick = refreshCurrentTask;
 $('compose').onclick = newTask;

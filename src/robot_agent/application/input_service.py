@@ -1,4 +1,5 @@
 import asyncio
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import uuid4
@@ -23,13 +24,16 @@ class InputService:
         self.asr = asr
         self.max_audio_bytes = max_audio_bytes
 
-    async def transcribe_audio(self, context, audio, content_type, request_key):
+    async def transcribe_audio(self, context, audio, content_type, request_key, *, requested_robot_binding_id=None):
         """Persist and transcribe an input without creating or completing a task."""
         if not audio or len(audio) > self.max_audio_bytes:
             raise PlanError("AUDIO_INVALID")
         if not request_key:
             raise PlanError("IDEMPOTENCY_KEY_REQUIRED")
-        digest = sha256(content_type.encode() + b"\0" + audio).hexdigest()
+        header = content_type.encode()
+        if requested_robot_binding_id is not None:
+            header = json.dumps([content_type, requested_robot_binding_id]).encode()
+        digest = sha256(header + b"\0" + audio).hexdigest()
         async with self.service.store.unit_of_work(context) as tx:
             existing = await tx.get_input(context, request_key)
             if existing:
@@ -77,11 +81,13 @@ class InputService:
             await tx.finish_input(context, request_key, text, provider_ref)
         return TranscribedAudio(input_id, text, provider_ref, asr_ms=asr_ms)
 
-    async def audio(self, context, audio, content_type, request_key, *, wait_for_plan=False, conversation_id=None):
+    async def audio(self, context, audio, content_type, request_key, *, wait_for_plan=False, conversation_id=None,
+                    requested_robot_binding_id=None):
         if conversation_id is not None:
             async with self.service.store.unit_of_work(context) as tx:
                 await self.service.require_conversation_control(tx, context, conversation_id)
-        transcript = await self.transcribe_audio(context, audio, content_type, request_key)
+        transcript = await self.transcribe_audio(context, audio, content_type, request_key,
+                                                 requested_robot_binding_id=requested_robot_binding_id)
         if transcript.result_task_id is not None:
             async with self.service.store.unit_of_work(context) as tx:
                 task = await tx.load_task(transcript.result_task_id, actor_scope=False)
@@ -92,7 +98,7 @@ class InputService:
                 return await self.service.view_in_transaction(tx, task)
         if not transcript.text:
             raise PlanError("ASR_EMPTY")
-        value = TaskInput(transcript.input_id, "audio", transcript.text, transcript.input_id)
+        value = TaskInput(transcript.input_id, "audio", transcript.text, transcript.input_id, requested_robot_binding_id)
         if conversation_id is None:
             view = await self.service.submit(context, value, transcript.input_id, wait_for_plan=wait_for_plan)
         else:
@@ -157,7 +163,7 @@ class InputService:
                       request_key=request_key, input_id=input_id, conversation_id=view.task_id,
                       turn_id=view.turn_id or view.task_id)
 
-    def text(self, *, request_id, text):
+    def text(self, *, request_id, text, requested_robot_binding_id=None):
         if not isinstance(text, str) or not text.strip():
             raise PlanError("TEXT_REQUIRED")
-        return TaskInput(request_id, "web", text, "")
+        return TaskInput(request_id, "web", text, "", requested_robot_binding_id)

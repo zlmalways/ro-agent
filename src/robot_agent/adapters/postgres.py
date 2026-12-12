@@ -315,15 +315,17 @@ class TaskTransaction:
             if customer_id is None:
                 return []
         rows = await self.connection.fetch("""
-            SELECT message_id, turn_id, seq, role, message_kind, content, created_at
-            FROM ra_task_messages
-            WHERE customer_id=$1 AND task_id=$2
-            ORDER BY seq
+            SELECT m.message_id, m.turn_id, m.seq, m.role, m.message_kind, m.content, m.created_at,
+                   t.requested_robot_binding_id
+            FROM ra_task_messages m LEFT JOIN ra_tasks t ON t.customer_id=m.customer_id AND t.task_id=m.turn_id
+            WHERE m.customer_id=$1 AND m.task_id=$2
+            ORDER BY m.seq
         """, customer_id, conversation_id)
         return [{"message_id": row["message_id"], "turn_id": row["turn_id"],
                  "seq": row["seq"], "role": row["role"],
                  "message_kind": row["message_kind"], "content": row["content"],
-                 "created_at": row["created_at"].isoformat()} for row in rows]
+                 "created_at": row["created_at"].isoformat(),
+                 "requested_robot_binding_id": row["requested_robot_binding_id"]} for row in rows]
 
     async def insert_llm_call(self, customer_id, llm_call_id, turn_id,
                               provider, model, endpoint, request_json):
@@ -424,7 +426,7 @@ class TaskTransaction:
         """, customer_id, conversation_id)
         return message_id
 
-    async def start_turn(self, task, text, *, message_id=None):
+    async def start_turn(self, task, text, *, requested_robot_binding_id=None, message_id=None):
         """Create a new execution row for a later message in the same chat."""
         conversation_id = task.conversation_id or task.task_id
         turn_seq = await self.connection.fetchval("""
@@ -434,7 +436,7 @@ class TaskTransaction:
         turn_id = str(uuid4())
         next_task = Task(turn_id, task.customer_id, task.actor_kind, task.actor_id, text,
                          state="RECEIVED", unit_id=str(uuid4()), conversation_id=conversation_id,
-                         turn_seq=turn_seq)
+                         turn_seq=turn_seq, requested_robot_binding_id=requested_robot_binding_id)
         await self.insert_task(next_task)
         await self.append_message(task.customer_id, conversation_id, turn_id, "user", "user_text", text,
                                   message_id=message_id)
@@ -549,8 +551,8 @@ class TaskTransaction:
         await self.create_conversation(task.customer_id, conversation_id, task.actor_kind, task.actor_id)
         await self.connection.execute("""INSERT INTO ra_tasks
             (customer_id,task_id,conversation_id,turn_seq,actor_kind,actor_id,goal_text,state,reason_code,version,unit_id,
-             error,advancement_stopped,cancel_result,pause_step_id,pause_command_id,pause_result,skipped_steps)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18)""",
+             error,advancement_stopped,cancel_result,pause_step_id,pause_command_id,pause_result,skipped_steps,requested_robot_binding_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18,$19)""",
                                       task.customer_id, task.task_id,
                                       conversation_id, turn_seq, task.actor_kind,
                                       task.actor_id, task.goal_text, task.state, task.reason_code, task.version, task.unit_id,
@@ -558,7 +560,7 @@ class TaskTransaction:
                                       _json(task.cancel_result) if task.cancel_result else None,
                                       task.pause_step_id, task.pause_command_id,
                                       _json(task.pause_result) if task.pause_result is not None else None,
-                                      list(task.skipped_steps))
+                                      list(task.skipped_steps), task.requested_robot_binding_id)
         self.loaded_versions[task.task_id] = task.version
         self.task_changes.add((task.customer_id, task.task_id))
 
@@ -620,7 +622,8 @@ class TaskTransaction:
                     pause_step_id=row["pause_step_id"], pause_command_id=row["pause_command_id"],
                     pause_result=json.loads(row["pause_result"]) if row["pause_result"] is not None else None,
                     skipped_steps=tuple(row["skipped_steps"]), planning_robot_id=row["planning_robot_id"],
-                    planning_generation=row["planning_generation"], restart_step_outcomes=restart_outcomes)
+                    planning_generation=row["planning_generation"], restart_step_outcomes=restart_outcomes,
+                    requested_robot_binding_id=row["requested_robot_binding_id"])
 
     @staticmethod
     def _task_error(row):
@@ -980,6 +983,7 @@ class SystemTaskTransaction(TaskTransaction):
     async def tasks_for_binding(self, binding):
         rows = await self.connection.fetch("""SELECT t.task_id FROM ra_tasks t WHERE t.customer_id=$1 AND (
             (t.state='PLANNING' AND t.planning_robot_id=$2)
+            OR (t.state IN ('RECEIVED','QUEUED','NEEDS_CLARIFICATION') AND t.requested_robot_binding_id=$2)
             OR EXISTS (SELECT 1 FROM ra_units u WHERE u.customer_id=t.customer_id AND u.task_id=t.task_id AND u.binding_id=$2)
             OR EXISTS (SELECT 1 FROM ra_execution_guard g WHERE g.customer_id=t.customer_id AND g.task_id=t.task_id AND g.binding_id=$2))
             ORDER BY t.task_id FOR UPDATE OF t""",

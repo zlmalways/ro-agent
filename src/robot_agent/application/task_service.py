@@ -16,7 +16,7 @@ from robot_agent.domain.errors import error_code, make_error, public_error, stop
 from robot_agent.domain.conversation import conversation_interaction
 from robot_agent.domain.validation import validate_plan
 
-from .scheduling import schedule
+from .scheduling import AllocationResult, schedule
 from .executor import Executor
 from .preflight import Preflight, approval_covers
 from robot_agent.domain.transitions import (
@@ -38,6 +38,13 @@ def plan_has_started(task, *, excluding=None):
                if command.command_id != excluding)
 
 
+def submission_digest(value, **scope):
+    fields = {"channel": value.channel, "text": value.text, "source_ref": value.source_ref, **scope}
+    if value.requested_robot_binding_id is not None:
+        fields["requested_robot_binding_id"] = value.requested_robot_binding_id
+    return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def task_view(task, allocation_robot_binding_id=None):
     conversation_id = task.conversation_id or task.task_id
     return TaskView(conversation_id, task.version, task.state, task.reason_code,
@@ -54,6 +61,7 @@ def task_view(task, allocation_robot_binding_id=None):
                            "source_refs": step.source_refs,
                            "description": step_description(step.action, step.args, task.snapshot.capability_labels)}
                           for step in task.plan.steps) if task.plan else (), goal_text=task.goal_text,
+                    requested_robot_binding_id=task.requested_robot_binding_id,
                     allocation_robot_binding_id=allocation_robot_binding_id,
                     plan_robot_binding_id=task.snapshot.robot_binding_id if task.plan and task.snapshot else None,
                     error=public_error(task), advancement_stopped=task.advancement_stopped, cancel_result=task.cancel_result,
@@ -252,13 +260,23 @@ class TaskService:
             tx.on_commit(session.record_execution, session.allocation, task)
         return change
 
+    async def _require_requested_robot(self, tx, context, binding_id):
+        if binding_id is None:
+            return
+        if not isinstance(binding_id, str) or not binding_id.strip():
+            raise PlanError("REQUESTED_ROBOT_UNAVAILABLE")
+        binding = await tx.get_binding(context.customer_id, binding_id, for_update=True)
+        online = self.robot.connected_robots(context.customer_id)
+        if (not binding or not binding["enabled"] or binding["isolation_reason"]
+                or online.get(binding_id) != binding["connection_generation"]):
+            raise PlanError("REQUESTED_ROBOT_UNAVAILABLE")
+
     async def submit(self, context, value, request_key, *, wait_for_plan=False):
         if not value.text.strip() or not request_key:
             raise PlanError("empty task/request key")
         if self.max_text_chars is not None and len(value.text) > self.max_text_chars:
             raise PlanError("TEXT_LIMIT_EXCEEDED")
-        digest = sha256(json.dumps({"channel": value.channel, "text": value.text, "source_ref": value.source_ref},
-                                  sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = submission_digest(value)
         async with self.store.unit_of_work(context) as tx:
             existing = await tx.get_request(context.customer_id, context.actor_id, request_key)
             if existing:
@@ -267,9 +285,11 @@ class TaskService:
                 task = await tx.load_task(existing[1], for_update=True)
                 return await self.view_in_transaction(tx, task)
             else:
+                await self._require_requested_robot(tx, context, value.requested_robot_binding_id)
                 conversation_id = str(uuid4())
                 task = Task(conversation_id, context.customer_id, context.actor_kind, context.actor_id, value.text,
-                            state="RECEIVED", unit_id=str(uuid4()), conversation_id=conversation_id, turn_seq=1)
+                            state="RECEIVED", unit_id=str(uuid4()), conversation_id=conversation_id, turn_seq=1,
+                            requested_robot_binding_id=value.requested_robot_binding_id)
                 await tx.insert_task(task)
                 if hasattr(tx, "append_message"):
                     await tx.append_message(context.customer_id, conversation_id, task.task_id,
@@ -291,9 +311,7 @@ class TaskService:
             raise PlanError("empty message/request key")
         if self.max_text_chars is not None and len(value.text) > self.max_text_chars:
             raise PlanError("TEXT_LIMIT_EXCEEDED")
-        digest = sha256(json.dumps({"channel": value.channel, "text": value.text,
-                                    "source_ref": value.source_ref, "conversation_id": conversation_id},
-                                   sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = submission_digest(value, conversation_id=conversation_id)
         target_id = None
         async with self.store.system_unit_of_work() as tx:
             existing = await tx.get_request(context.customer_id, context.actor_id, request_key, "message")
@@ -308,9 +326,14 @@ class TaskService:
             owner = await self.require_conversation_control(tx, context, conversation_id)
             if not conversation_interaction(current)["can_message"]:
                 raise ConflictError("conversation has an active turn")
+            if (current and current.state == "NEEDS_CLARIFICATION" and value.requested_robot_binding_id is not None
+                    and value.requested_robot_binding_id != current.requested_robot_binding_id):
+                raise ConflictError("TURN_ROBOT_FIXED")
+            await self._require_requested_robot(tx, context, value.requested_robot_binding_id)
             if current is None:
                 first = Task(str(uuid4()), owner.customer_id, owner.actor_kind, owner.actor_id,
-                             value.text, unit_id=str(uuid4()), conversation_id=conversation_id, turn_seq=1)
+                             value.text, unit_id=str(uuid4()), conversation_id=conversation_id, turn_seq=1,
+                             requested_robot_binding_id=value.requested_robot_binding_id)
                 await tx.insert_task(first)
                 await tx.append_message(first.customer_id, conversation_id, first.task_id,
                                         "user", "user_text", value.text, request_key=request_key)
@@ -333,7 +356,7 @@ class TaskService:
                     "state": changed.state, "actor_kind": context.actor_kind, "actor_id": context.actor_id}))
                 target_id = current.task_id
             else:
-                next_task = await tx.start_turn(current, value.text, message_id=None)
+                next_task = await tx.start_turn(current, value.text, requested_robot_binding_id=value.requested_robot_binding_id)
                 await tx.put_request(context.customer_id, context.actor_id, request_key, digest,
                                      next_task.task_id, "message")
                 await tx.append_event(next_task.task_id, TaskEvent("received", {
@@ -448,9 +471,11 @@ class TaskService:
                 return None
         context = TrustedContext(task.customer_id, task.actor_kind, task.actor_id)
         try:
-            # FIFO checks need the same complete candidate set as new requests;
-            # available_choice keeps an existing plan fixed to its original robot.
-            candidates = await self.resources.online_robot_details(context)
+            target = task.requested_robot_binding_id
+            if target is None:
+                candidates = await self.resources.online_robot_details(context)
+            else:
+                candidates = [await self.resources.snapshot(context, target)]
         except (DependencyUnavailable, PreflightBlocked, PermissionError) as exc:
             await self._block_current(task, exc, phase="scheduling")
             return None
@@ -471,7 +496,14 @@ class TaskService:
                         and (not snapshot.binding_version or (binding["version"] == snapshot.binding_version
                              and binding["connection_generation"] == snapshot.generation))):
                     verified.append(snapshot)
-            result = await schedule(task, verified, tx)
+            if target is None:
+                result = await schedule(task, verified, tx)
+            elif verified and (verified[0].customer_id, verified[0].robot_binding_id) == (task.customer_id, target):
+                # An explicit choice grounds planning even while the robot is busy.
+                # Dispatch takes the exclusive execution lock immediately before sending.
+                result = AllocationResult("assigned", verified[0])
+            else:
+                result = AllocationResult("blocked", reason_code="NO_ONLINE_ROBOT")
             if result.status == "assigned":
                 state = "PLANNING"
             else:
@@ -1521,7 +1553,8 @@ class TaskService:
 
     async def on_robot_disconnected(self, binding, generation, *, execution=None):
         async with self.store.system_unit_of_work() as tx:
-            stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
+            # Include an explicitly targeted submission that was committing when its session closed.
+            stored = await tx.get_binding(binding["customer_id"], binding["binding_id"], for_update=True)
             if stored is None or stored["connection_generation"] != generation:
                 return
             for task in await tx.tasks_for_binding(binding):
@@ -1546,6 +1579,7 @@ class TaskService:
         binding_id = allocation.robot_binding_id if allocation else (task.snapshot.robot_binding_id if task.snapshot else None)
         if binding_id is None and task.state == "PLANNING":
             binding_id = task.planning_robot_id
+        binding_id = binding_id or task.requested_robot_binding_id
         if binding_id is None:
             return False
         binding = await tx.get_binding(task.customer_id, binding_id)

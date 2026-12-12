@@ -8,7 +8,7 @@ import pytest_asyncio
 
 from robot_agent.adapters.dlv0 import Dlv0Robot
 from robot_agent.application.resources import Resources
-from robot_agent.domain.models import CandidatePlan, DependencyUnavailable, TaskInput, TrustedContext
+from robot_agent.domain.models import CandidatePlan, ConflictError, DependencyUnavailable, PlanError, TaskInput, TrustedContext
 from tests.fixtures.minimal import build_service
 from tests.fixtures.submission import submit_and_plan
 
@@ -57,6 +57,89 @@ async def fleet(postgres_store):
         yield service, robot, resources, bindings, sessions, frames, connect
     finally:
         await service.close_work()
+
+
+async def test_manual_choice_plans_for_busy_b_without_claiming_it(fleet, postgres_store):
+    service, robot, resources, _, sessions, frames, connect = fleet
+    await connect('A')
+    await connect('B')
+    choice = replace(INPUT, requested_robot_binding_id='binding-b')
+    service.policy.result = 'require_confirmation'
+    first = await submit_and_plan(service, USER, choice, 'first')
+    assert first.state == 'WAITING_APPROVAL'
+    await service.decide(USER, first.task_id, first.version, 'approve', 'approve-first', expected_turn_id=first.turn_id, plan_id=first.plan_id)
+    await service.dispatch_next('test-deployment')
+    cmd = frames['B'][0]
+    await robot.handle(sessions['B'], dict(type='readiness', busy=True, busy_cmd_id=cmd['cmd_id']))
+    with (patch.object(resources, 'online_robot_details', wraps=resources.online_robot_details) as read_all,
+          patch.object(service.planner, 'plan', wraps=service.planner.plan) as plan):
+        second = await submit_and_plan(service, USER, choice, 'second')
+        read_all.assert_not_awaited()
+        snapshot = plan.await_args.args[-1]
+        assert snapshot.environment_labels == {'test-table': '桌边 B'}
+        assert snapshot.capability_labels == {'test-pick': '拿水 B'}
+    assert second.state == 'WAITING_APPROVAL' and second.allocation_robot_binding_id is None
+    assert second.plan_robot_binding_id == second.requested_robot_binding_id == 'binding-b'
+    assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == first.turn_id
+    await service.decide(USER, second.task_id, second.version, 'approve', 'approve', expected_turn_id=second.turn_id, plan_id=second.plan_id)
+    await service.dispatch_next('test-deployment')
+    assert (await service.get(USER, second.task_id)).state == 'QUEUED'
+    for index in (0, 1):
+        await robot.handle(sessions['B'], dict(type='cmd_status', cmd_id=frames['B'][index]['cmd_id'], state='succeeded'))
+        await service.dispatch_next('test-deployment')
+    assert len(frames['B']) == 2 and not frames['A']
+    await robot.handle(sessions['B'], dict(type='readiness', busy=False))
+    await service.dispatch_next('test-deployment')
+    assert len(frames['B']) == 3 and not frames['A']
+    assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == second.turn_id
+
+
+async def test_target_is_per_turn_and_request_replays_check_the_robot(fleet):
+    service, _, _, _, _, _, connect = fleet
+    await connect('A')
+    await connect('B')
+    service.policy.result = 'require_confirmation'
+    chat = await service.create_conversation(USER, 'new')
+    choice = replace(INPUT, requested_robot_binding_id='binding-b')
+    first = await service.message(USER, chat.task_id, choice, 'one')
+    await service.schedule_pending('test-deployment', task_id=first.turn_id)
+    same = await service.message(USER, chat.task_id, choice, 'one')
+    assert same.turn_id == first.turn_id and same.requested_robot_binding_id == 'binding-b'
+    with pytest.raises(ConflictError):
+        await service.message(USER, chat.task_id, INPUT, 'one')
+    await service.cancel(USER, chat.task_id, same.version, 'cancel', expected_turn_id=first.turn_id)
+    second = await service.message(USER, chat.task_id, INPUT, 'two')
+    await service.schedule_pending('test-deployment', task_id=second.turn_id)
+    latest = await service.get(USER, chat.task_id)
+    assert latest.requested_robot_binding_id is None
+    assert latest.reason_code == 'MULTI_ROBOT_SCHEDULING_NOT_IMPLEMENTED'
+    assert [m['requested_robot_binding_id'] for m in latest.messages if m['message_kind'] == 'user_text'] == ['binding-b', None]
+
+
+@pytest.mark.parametrize('target', ['binding-b', 'binding-c', 'unknown'])
+async def test_unavailable_requested_robot_does_not_fall_back_to_online_a(fleet, postgres_store, target):
+    service, _, _, _, _, frames, connect = fleet
+    await connect('A')
+    await connect('C')
+    with pytest.raises(PlanError, match='REQUESTED_ROBOT_UNAVAILABLE'):
+        await service.submit(USER, replace(INPUT, requested_robot_binding_id=target), 'unavailable')
+    assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_tasks') == 0
+    assert not any(frames.values())
+
+
+async def test_submitted_target_disconnect_cancels_before_planning_even_if_it_reconnects(fleet):
+    service, robot, _, _, sessions, frames, connect = fleet
+    await connect('A')
+    await connect('B')
+    task = await service.submit(USER, replace(INPUT, requested_robot_binding_id='binding-b'), 'before-disconnect')
+    await robot.unregister(sessions['B'])
+    await connect('B')
+    with patch.object(service.planner, 'plan', wraps=service.planner.plan) as plan:
+        await service.schedule_pending('test-deployment', task_id=task.turn_id)
+        plan.assert_not_awaited()
+    ended = await service.get(USER, task.task_id)
+    assert (ended.state, ended.reason_code) == ('CANCELLED', 'COMMAND_CONNECTION_LOST')
+    assert not any(frames.values())
 
 
 async def test_connections_return_customer_ids_and_generations_only(fleet):

@@ -67,6 +67,7 @@ class TaskInput:
     channel: str
     text: str
     source_ref: str
+    requested_robot_binding_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,7 @@ class Task:
     planning_generation: int | None = None
     # Snapshot recorded by startup recovery, independent of later robot receipts.
     restart_step_outcomes: Mapping[str, str] = field(default_factory=dict)
+    requested_robot_binding_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -340,6 +342,7 @@ class TaskView:
     pause_command_id: str = ""
     pause_result: Mapping[str, Any] | None = None
     skipped_steps: tuple[str, ...] = ()
+    requested_robot_binding_id: str | None = None
 
 
 @dataclass(frozen=True)
