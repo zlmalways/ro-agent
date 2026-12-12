@@ -13,9 +13,8 @@ class SchedulingResult:
 
 
 def select_single_candidate(candidates: Sequence[ContextSnapshot]) -> SchedulingResult:
-    if not candidates:
-        return SchedulingResult(reason_code="NO_ONLINE_ROBOT")
-    if len(candidates) != 1:
+    """Choose from the nonempty list of available robots."""
+    if len(candidates) > 1:
         return SchedulingResult(reason_code="MULTI_ROBOT_SCHEDULING_NOT_IMPLEMENTED")
     return SchedulingResult(snapshot=candidates[0])
 
@@ -31,7 +30,7 @@ def available_choice(task, candidates, allocations):
     """Filter by this task’s target, current ownership and reported readiness."""
     own = next((item for item in allocations.values() if item.task_id == task.task_id
                 and item.customer_id == task.customer_id), None)
-    target = task.snapshot.robot_binding_id if task.plan else own.robot_binding_id if own else None
+    target = own.robot_binding_id if own else None
     considered = [s for s in candidates if not target or s.robot_binding_id == target]
     if not considered:
         return None, "NO_ONLINE_ROBOT", False

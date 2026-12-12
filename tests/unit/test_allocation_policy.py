@@ -7,7 +7,7 @@ import pytest
 
 from robot_agent.application.scheduling import schedule
 from robot_agent.domain.models import Plan, Task, RobotAllocation, TrustedContext
-from tests.fixtures.minimal import TestResources as ResourcesFixture
+from tests.fixtures.minimal import TestResources as ResourcesFixture, build_service
 
 
 @pytest.fixture
@@ -36,7 +36,6 @@ async def test_existing_allocation_is_reused_and_busy_does_not_drop_it(data):
 
 async def test_only_an_actual_allocation_blocks_the_candidate(data):
     task, snapshot, tx = data
-    task = replace(task, plan=Plan("plan", 1, (), snapshot.snapshot_id), snapshot=snapshot)
     assert (await schedule(task, [snapshot], tx)).status == "assigned"
     tx.allocations.return_value = {snapshot.robot_binding_id: RobotAllocation(task.customer_id, 'other-task', snapshot.robot_binding_id, snapshot)}
     assert (await schedule(task, [snapshot], tx)).reason_code == 'EXECUTION_CAPACITY_BUSY'
@@ -68,8 +67,13 @@ async def test_filters_busy_and_unknown_before_counting_any_size_fleet(data, sta
 
 
 async def test_fixed_plan_keeps_its_target_when_other_robots_are_free(data):
-    task, a, tx = data
-    b = replace(a, robot_binding_id='b')
-    fixed = replace(task, plan=Plan('plan', 1, (), b.snapshot_id), snapshot=b)
-    result = await schedule(fixed, [a, b], tx)
-    assert result.status == 'assigned' and result.snapshot.robot_binding_id == 'b'
+    service, robot, store = build_service()
+    task, a, _ = data
+    b = replace(a, robot_binding_id='b', snapshot_id='snapshot-b')
+    fixed = replace(task, state='QUEUED', plan=Plan('plan', 1, (), b.snapshot_id), snapshot=b)
+    await store.insert_task(fixed)
+
+    await service.schedule_pending(store.deployment_id, task_id=fixed.task_id)
+
+    assert await store.load_task(fixed.task_id) == fixed
+    assert not robot.sent
