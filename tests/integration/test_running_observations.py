@@ -24,6 +24,42 @@ async def start(fleet, receipt='running'):
     return task, command
 
 
+async def test_busy_reports_match_live_execution_without_task_or_command_queries(fleet, postgres_store):
+    service, robot, _, _, sessions, frames, _ = fleet
+    task, first = await start(fleet)
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        # A normal busy report must not need either table, even if both are locked.
+        await conn.execute("LOCK TABLE ra_tasks, ra_commands IN ACCESS EXCLUSIVE MODE")
+        async with asyncio.timeout(3):
+            for extra in ({}, {"busy_cmd_id": first["cmd_id"]}):
+                await robot.handle(sessions["A"], {"type": "readiness", "busy": True, **extra})
+    assert (await service.get(USER, task.task_id)).state == "RUNNING"
+    assert len(frames["A"]) == 1
+
+
+async def test_busy_report_only_accepts_matching_unresolved_command_after_disconnect(fleet, postgres_store):
+    service, robot, _, bindings, sessions, _, connect = fleet
+    task, first = await start(fleet)
+    await robot.unregister(sessions["A"])
+    session = await connect("A")
+    cmd_id = first["cmd_id"]
+    assert (await service.get(USER, task.task_id)).state == "CANCELLED"
+    async with postgres_store.system_unit_of_work() as tx:
+        assert await tx.has_inflight_command(bindings["A"], cmd_id)
+        assert await tx.has_inflight_command(bindings["A"], "")
+        assert not await tx.has_inflight_command(bindings["B"], cmd_id)
+        assert not await tx.has_inflight_command(dict(bindings["A"], customer_id="other-customer"), cmd_id)
+        assert not await tx.has_inflight_command(bindings["A"], "another")
+        assert not tx.loaded_versions
+    for extra in ({}, {"busy_cmd_id": cmd_id}):
+        await robot.handle(session, {"type": "readiness", "busy": True, **extra})
+    assert not await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings WHERE binding_id='test-binding'")
+    await robot.handle(session, {"type": "cmd_status", "cmd_id": cmd_id, "state": "succeeded"})
+    async with postgres_store.system_unit_of_work() as tx:
+        assert not await tx.has_inflight_command(bindings["A"], cmd_id)
+        assert not await tx.has_inflight_command(bindings["A"], "")
+
+
 @pytest.mark.parametrize('kind', ['readiness', 'telemetry'])
 @pytest.mark.parametrize('receipt', [None, 'running'])
 async def test_identical_periodic_reports_preserve_running_and_next_step_once(
@@ -99,7 +135,7 @@ async def test_newest_state_is_checked_after_current_command_finishes(fleet, pos
     assert blocked.result_summary[0]['outcome'] == 'SUCCEEDED'
 
 
-@pytest.mark.parametrize('fault', ['cancel', 'disconnect', 'disabled', 'unknown_command'])
+@pytest.mark.parametrize('fault', ['cancel', 'disconnect', 'disabled', 'unknown_command', 'wrong_busy_id'])
 async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, postgres_store, fault):
     service, robot, _, _, sessions, frames, _ = fleet
     task, first = await start(fleet)
@@ -116,12 +152,15 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
     elif fault == 'disabled':
         await postgres_store.pool.execute(
             "UPDATE ra_robot_bindings SET enabled=false,version=version+1 WHERE binding_id='test-binding'")
+    elif fault == 'wrong_busy_id':
+        await robot.handle(sessions['A'], dict(type='readiness', busy=True, busy_cmd_id='wrong-id'))
     else:
         await robot.handle(sessions['A'], dict(type='hello', robot_id='test-robot', busy_cmd_id='unknown-command'))
     await service.schedule_and_dispatch(postgres_store.deployment_id)
     result = await service.get(USER, task.task_id)
     expected = {'cancel': ('CANCELLED', ''), 'disconnect': ('CANCELLED', 'COMMAND_CONNECTION_LOST'),
-                'disabled': ('CANCELLED', 'ROBOT_DISABLED'), 'unknown_command': ('BLOCKED', 'UNTRACKED_EXECUTION')}
+                'disabled': ('CANCELLED', 'ROBOT_DISABLED'), 'unknown_command': ('BLOCKED', 'UNTRACKED_EXECUTION'),
+                'wrong_busy_id': ('BLOCKED', 'UNTRACKED_EXECUTION')}
     assert (result.state, result.reason_code) == expected[fault]
     if fault == 'disconnect':
         assert result.result_summary[0]['outcome'] == 'RESULT_UNKNOWN'

@@ -1012,14 +1012,29 @@ class SystemTaskTransaction(TaskTransaction):
 
         self.fleet_changes.add((binding["customer_id"], binding["binding_id"]))
 
-    async def tasks_for_binding(self, binding):
-        rows = await self.connection.fetch("""SELECT t.task_id FROM ra_tasks t WHERE t.customer_id=$1 AND (
+    async def has_inflight_command(self, binding, command_id):
+        # A disconnected task may be cancelled while its command still has an unknown outcome.
+        return await self.connection.fetchval("""
+            SELECT EXISTS (
+                SELECT 1 FROM ra_commands c
+                JOIN ra_tasks t ON (t.customer_id, t.task_id, t.active_plan_id) =
+                                   (c.customer_id, c.task_id, c.plan_id)
+                WHERE c.customer_id=$1 AND c.binding_id=$2 AND ($3::text='' OR c.command_id=$3)
+                  AND c.dispatch_state NOT IN ('PREPARED', 'NOT_SENT')
+                  AND c.outcome NOT IN ('SUCCEEDED', 'FAILED')
+            )""", binding["customer_id"], binding["binding_id"], command_id)
+
+    async def tasks_for_binding(self, binding, *, unfinished_only=False):
+        # Busy reports can refer to an old command whose final outcome is still unknown.
+        excluded = list(TERMINAL_TASK_STATES) if unfinished_only else []
+        rows = await self.connection.fetch("""SELECT t.task_id FROM ra_tasks t
+            WHERE t.customer_id=$1 AND t.state <> ALL($3::text[]) AND (
             (t.state='PLANNING' AND t.planning_robot_id=$2)
             OR (t.state IN ('RECEIVED','QUEUED','NEEDS_CLARIFICATION') AND t.requested_robot_binding_id=$2)
             OR EXISTS (SELECT 1 FROM ra_units u WHERE u.customer_id=t.customer_id AND u.task_id=t.task_id AND u.binding_id=$2)
             OR EXISTS (SELECT 1 FROM ra_execution_guard g WHERE g.customer_id=t.customer_id AND g.task_id=t.task_id AND g.binding_id=$2))
             ORDER BY t.task_id FOR UPDATE OF t""",
-            binding["customer_id"], binding["binding_id"])
+            binding["customer_id"], binding["binding_id"], excluded)
         return [await self.load_task(row["task_id"]) for row in rows]
 
     async def record_diagnostic(self, binding, generation, event_id, frame):

@@ -1390,8 +1390,7 @@ class TaskService:
                                            {"cmd_id": event.cmd_id, "state": event.state, "reason": "STALE_CONNECTION"})
                 return
             if not binding["enabled"]:
-                for previous in await tx.tasks_for_binding(binding):
-                    await self._abandon_task(tx, previous, "ROBOT_DISABLED")
+                await self._abandon_binding_tasks(tx, binding, "ROBOT_DISABLED")
             session = self.robot.session_for(event.customer_id, event.robot_binding_id, event.connection_generation)
             live = session.execution if session else None
             if binding["enabled"] and live and any(command.command_id == event.cmd_id for command in live.commands):
@@ -1552,46 +1551,46 @@ class TaskService:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or not stored["enabled"] or stored["wire_robot_id"] != frame["robot_id"]:
                 raise PermissionError("robot binding unavailable")
-            tasks = await tx.tasks_for_binding(binding)
-            # A new command connection starts a new execution session. This also
-            # covers replacement before the old socket's finally/unregister ran.
-            for task in tasks:
-                await self._abandon_task(tx, task, "COMMAND_CONNECTION_LOST")
-            tasks = await tx.tasks_for_binding(binding)
+            # A replacement may arrive before the old socket's disconnect cleanup.
+            await self._abandon_binding_tasks(tx, stored, "COMMAND_CONNECTION_LOST")
             generation = await tx.activate_binding(stored)
-            await self._observe_busy(tx, stored, generation, frame, tasks)
+            await self._isolate_untracked_execution(tx, stored, generation, frame)
         await self._cancel_invalid_planning()
         return generation
 
-    async def _observe_busy(self, tx, binding, generation, frame, tasks):
-        tasks = [self._current_execution(task) for task in tasks]
-        command_id = frame.get("busy_cmd_id", "")
-        active = tuple(command for task in tasks for command in inflight_commands(task))
-        tracked = any(command.command_id == command_id for command in active)
-        has_active = bool(active)
-        if (command_id and not tracked) or (frame.get("busy") is True and not has_active):
-            evidence_id = str(uuid4())
-            await tx.record_diagnostic(binding, generation, evidence_id, {"reason": "UNTRACKED_EXECUTION", "busy_cmd_id": command_id})
-            await tx.isolate_binding(binding, "UNTRACKED_EXECUTION", evidence_id)
-            for task in tasks:
-                if task.state not in TERMINAL_TASK_STATES:
-                    changed = replace(task, state="BLOCKED", reason_code="UNTRACKED_EXECUTION", version=task.version + 1)
-                    await self._persist(tx, ChangeSet(changed))
-                    await tx.append_event(task.task_id, TaskEvent("binding_isolated", {"reason_code": "UNTRACKED_EXECUTION"}))
+    async def _isolate_untracked_execution(self, tx, binding, generation, frame) -> bool:
+        """Return True only when this report requires isolating the robot."""
+        command_id = frame.get("busy_cmd_id") or ""
+        if not command_id and frame.get("busy") is not True:
+            return False
+
+        session = self.robot.session_for(binding["customer_id"], binding["binding_id"], generation)
+        if session and session.execution and any(
+            session.owns_command(cmd) and (not command_id or cmd.command_id == command_id)
+            for cmd in inflight_commands(session.execution)
+        ):
+            return False
+        if await tx.has_inflight_command(binding, command_id):
+            return False
+
+        evidence_id = str(uuid4())
+        await tx.record_diagnostic(binding, generation, evidence_id, {"reason": "UNTRACKED_EXECUTION", "busy_cmd_id": command_id})
+        await tx.isolate_binding(binding, "UNTRACKED_EXECUTION", evidence_id)
+        return True
 
     async def on_robot_observation(self, binding, generation, frame):
         async with self.store.system_unit_of_work() as tx:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"])
             if stored is None or stored["connection_generation"] != generation:
                 return
-            if stored["enabled"] and not (frame.get("busy") is True or frame.get("busy_cmd_id")):
-                return
-            tasks = await tx.tasks_for_binding(binding)
             if not stored["enabled"]:
-                for task in tasks:
-                    await self._abandon_task(tx, task, "ROBOT_DISABLED")
-            else:
-                await self._observe_busy(tx, stored, generation, frame, tasks)
+                await self._abandon_binding_tasks(tx, binding, "ROBOT_DISABLED")
+            elif await self._isolate_untracked_execution(tx, stored, generation, frame):
+                for task in await tx.tasks_for_binding(binding, unfinished_only=True):
+                    task = self._current_execution(task)
+                    changed = replace(task, state="BLOCKED", reason_code="UNTRACKED_EXECUTION", version=task.version + 1)
+                    await self._persist(tx, ChangeSet(changed))
+                    await tx.append_event(task.task_id, TaskEvent("binding_isolated", {"reason_code": "UNTRACKED_EXECUTION"}))
 
     async def on_robot_disconnected(self, binding, generation, *, execution=None):
         async with self.store.system_unit_of_work() as tx:
@@ -1599,12 +1598,15 @@ class TaskService:
             stored = await tx.get_binding(binding["customer_id"], binding["binding_id"], for_update=True)
             if stored is None or stored["connection_generation"] != generation:
                 return
-            for task in await tx.tasks_for_binding(binding):
-                if execution and task.task_id == execution.task_id and task.version == execution.version:
-                    task = execution
-                await self._abandon_task(
-                    tx, task, "COMMAND_CONNECTION_LOST" if stored["enabled"] else "ROBOT_DISABLED")
+            reason = "COMMAND_CONNECTION_LOST" if stored["enabled"] else "ROBOT_DISABLED"
+            await self._abandon_binding_tasks(tx, binding, reason, execution=execution)
         await self._cancel_invalid_planning()
+
+    async def _abandon_binding_tasks(self, tx, binding, reason, *, execution=None):
+        for task in await tx.tasks_for_binding(binding, unfinished_only=True):
+            if execution and task.task_id == execution.task_id and task.version == execution.version:
+                task = execution
+            await self._abandon_task(tx, task, reason)
 
     async def _abandon_disabled_tasks(self):
         # Scope by durable allocation or plan, never by the robot currently online.

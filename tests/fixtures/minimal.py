@@ -6,7 +6,7 @@ import asyncio
 from uuid import uuid4
 
 from robot_agent.application.task_service import TaskService
-from robot_agent.domain.transitions import TERMINAL_TASK_STATES
+from robot_agent.domain.transitions import TERMINAL_TASK_STATES, inflight_commands
 from robot_agent.domain.models import ActionCatalog, CandidatePlan, ConflictError, ContextSnapshot, RobotAllocation, SendObservation
 
 
@@ -75,8 +75,14 @@ class MemoryTestStore:
     async def record_diagnostic(self, binding, generation, event_id, frame):
         pass
 
-    async def tasks_for_binding(self, binding):
+    async def has_inflight_command(self, binding, command_id):
+        return any(cmd.customer_id == binding["customer_id"] and cmd.robot_binding_id == binding["binding_id"]
+                   and (not command_id or cmd.command_id == command_id)
+                   for task in self.tasks.values() for cmd in inflight_commands(task))
+
+    async def tasks_for_binding(self, binding, *, unfinished_only=False):
         return [deepcopy(task) for task in self.tasks.values() if task.customer_id == binding["customer_id"]
+                and (not unfinished_only or task.state not in TERMINAL_TASK_STATES)
                 and ((task.snapshot and task.snapshot.robot_binding_id == binding["binding_id"])
                      or (task.state == "PLANNING" and task.planning_robot_id == binding["binding_id"]))]
 

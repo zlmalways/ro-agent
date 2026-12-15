@@ -7,7 +7,7 @@ from robot_agent.domain.robot_report import RobotReportError, validate_report_va
 PROTOCOL = "dlv/0"
 STATUS_STATES = frozenset({"pending", "running", "succeeded", "failed"})
 READINESS_FIELDS = (
-    "executor", "skill_server_ready", "busy", "outbox", "map", "waypoints", "waypoint_names",
+    "executor", "skill_server_ready", "busy", "busy_cmd_id", "outbox", "map", "waypoints", "waypoint_names",
     "preload", "nav_server_ready", "brain_server_ready", "brain_engine", "brain_ckpt",
     "brain_prompt_profile", "brain_preset", "brain_skills",
 )
@@ -41,7 +41,7 @@ def parse_frame(value):
         for key in ("busy_cmd_id", "runtime_id", "executor"):
             if key in value and not isinstance(value[key], str):
                 raise PlanError("invalid hello identifier")
-        fields = ("robot_id", "skills", "capabilities", "busy_cmd_id", "runtime_id", "executor") + READINESS_FIELDS
+        fields = ("robot_id", "skills", "capabilities", "runtime_id") + READINESS_FIELDS
     elif kind == "cmd_status":
         if not isinstance(value.get("cmd_id"), str) or not value["cmd_id"] or value.get("state") not in STATUS_STATES:
             raise PlanError("invalid cmd_status")

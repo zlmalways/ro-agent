@@ -71,6 +71,31 @@ async def test_disabled_query_uses_current_robot_and_excludes_finished_tasks(pos
         assert not tx.loaded_versions
 
 
+async def test_binding_cleanup_locks_and_loads_only_unfinished_tasks(postgres_store):
+    binding = {"customer_id": CONTEXT.customer_id, "binding_id": "test-binding"}
+    async with postgres_store.system_unit_of_work() as tx:
+        for state in ("REPLIED", "SUCCEEDED", "FAILED", "CANCELLED"):
+            await _store_task(tx, state, state, planned_for="test-binding")
+        await _store_task(tx, "skipped", "COMPLETED_WITH_SKIPS", planned_for="test-binding", skipped_steps=("s1",))
+        await _store_task(tx, "queued", "QUEUED", requested="test-binding")
+        await _store_task(tx, "planning", "PLANNING", planning_robot_id="test-binding", planning_generation=1)
+        await _store_task(tx, "approval", "WAITING_APPROVAL", planned_for="test-binding")
+        await _store_task(tx, "unassigned", "QUEUED")
+
+    async with postgres_store.system_unit_of_work() as tx:
+        tasks = await tx.tasks_for_binding(binding, unfinished_only=True)
+        assert [task.task_id for task in tasks] == ["approval", "planning", "queued"]
+        assert set(tx.loaded_versions) == {"approval", "planning", "queued"}
+        # A second connection can still lock the finished rows while cleanup is in progress.
+        rows = await postgres_store.pool.fetch("""
+            SELECT task_id FROM ra_tasks WHERE task_id IN ('REPLIED','SUCCEEDED','FAILED','CANCELLED','skipped')
+            FOR UPDATE NOWAIT""")
+        assert len(rows) == 5
+
+    async with postgres_store.system_unit_of_work() as tx:
+        assert len(await tx.tasks_for_binding(binding)) == 8
+
+
 async def test_request_key_idempotency(persisted_service, postgres_store):
     service, robot = persisted_service
     first = await submit_and_plan(service, CONTEXT, INPUT, "same-key")

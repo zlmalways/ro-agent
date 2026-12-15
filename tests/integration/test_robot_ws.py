@@ -61,10 +61,35 @@ async def test_stale_connection_does_not_update(ws_robot, postgres_store):
     await service._dispatch_pending(wait_for_send=True)
     command_id = frames[0]["cmd_id"]
     current, _ = await connect_session(robot, busy_cmd_id=command_id)
+    assert not await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings WHERE binding_id='test-binding'")
+    assert (await service.get(CONTEXT, view.task_id)).state == "CANCELLED"
     await robot.handle(old, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
     assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     await robot.handle(current, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
     assert (await service.get(CONTEXT, view.task_id)).result_summary[0]["outcome"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("report", ["idle", "busy", "matching", "unknown"])
+async def test_reconnect_skips_closed_tasks_and_checks_unresolved_command(ws_robot, postgres_store, report):
+    service, robot = ws_robot
+    old, frames = await connect_session(robot, busy=False)
+    view = await submit_and_plan(service, CONTEXT, TaskInput("req", "web", "test", ""), "key")
+    command_id = frames[0]["cmd_id"]
+    await robot.unregister(old)
+    ended = await service.get(CONTEXT, view.task_id)
+    assert ended.state == "CANCELLED" and ended.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
+
+    # Keep the old task row locked. A command existence check can read it but must not lock it.
+    hello = {"idle": {"busy": False}, "busy": {"busy": True},
+             "matching": {"busy_cmd_id": command_id}, "unknown": {"busy_cmd_id": "unrelated"}}
+    async with postgres_store.pool.acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT task_id FROM ra_tasks WHERE task_id=$1 FOR UPDATE", view.turn_id)
+        async with asyncio.timeout(3):
+            _, sent = await connect_session(robot, **hello[report])
+    reason = await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings WHERE binding_id='test-binding'")
+    assert reason == ("UNTRACKED_EXECUTION" if report == "unknown" else "")
+    assert not sent
+    assert (await service.get(CONTEXT, view.task_id)).version == ended.version
 
 
 async def test_only_current_lock_owner_can_stop_its_command(ws_robot):

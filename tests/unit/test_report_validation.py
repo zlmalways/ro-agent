@@ -12,6 +12,7 @@ BAD = [
     ("nav_server_ready", "true"),
     ("brain_server_ready", 1),
     ("busy", "false"),
+    ("busy_cmd_id", 42),
     ("skill_server_ready", []),
     ("outbox", True),
     ("outbox", -1),
@@ -48,6 +49,12 @@ def test_real_initial_unknown_values_and_skill_forms_remain_legal(kind):
         "waypoint_names": ["前台"],
     }
     assert parse_frame(frame)["nav_server_ready"] is None
+
+
+@pytest.mark.parametrize("command_id", ["", "cmd-1"])
+def test_readiness_preserves_busy_command_id(command_id):
+    frame = {"type": "readiness", "busy": True, "busy_cmd_id": command_id}
+    assert parse_frame(frame) == frame
 
 
 def test_actual_robot_skill_catalog_shape_is_accepted():
