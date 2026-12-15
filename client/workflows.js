@@ -4,15 +4,15 @@ function createFleetWorkflows({request, node}) {
   const el = id => document.getElementById('workflow-' + id);
   const editor = el('editor');
   const kinds = {
-    move_to: {label:'移动到', arg:'location', targets:'waypoints', labels:'environment_labels'},
-    vla_skill: {label:'调用技能', arg:'skill_id', targets:'brain_skills', labels:'capability_labels'}
+    move_to: {label:'移动到', arg:'location', targets:'waypoints', labels:'environment_labels', issue:'航点已失效'},
+    vla_skill: {label:'调用技能', arg:'skill_id', targets:'brain_skills', labels:'capability_labels', issue:'技能已失效'}
   };
   let detail = null, draft = null, editing = -1, saving = false, writable = false;
 
   let changing = false, editorChoices = '';
 
-  function actionButton(label, callback) {
-    const button = node('button', label, 'quiet');
+  function actionButton(label, callback, className = 'quiet') {
+    const button = node('button', label, className);
     button.type = 'button';
     button.onclick = callback;
     return button;
@@ -22,7 +22,9 @@ function createFleetWorkflows({request, node}) {
       && Object.keys(snapshot[kinds[action].targets]).length > 0;
   }
   function describe(step) {
-    const kind = kinds[step.action], target = step.args[kind.arg];
+    const kind = kinds[step.action];
+    if (!kind) return step.action;
+    const target = step.args[kind.arg];
     const labels = detail?.snapshot?.[kind.labels] ||
       (step.action === 'move_to' ? detail?.environment?.entries : detail?.capability?.entries);
     return kind.label + ' · ' + (labels?.[target] || target);
@@ -41,52 +43,88 @@ function createFleetWorkflows({request, node}) {
     document.getElementById('workflows').hidden = !next;
     el('list').replaceChildren();
     el('status').textContent = '';
-    const held = next?.availability?.pending;
-    el('pending').hidden = !held;
-    if (held) {
-      el('held-name').textContent = held.name;
-      el('held-steps').replaceChildren(...held.steps.map(step => node('li',describe(step))));
-      el('start').disabled = !current || !held.can_start;
-      el('start').title = held.can_start ? '' : '当前用户没有批准执行的权限。';
-      el('start').onclick = () => updateReservation('/robots/' + encodeURIComponent(next.robot.binding_id) +
-        '/workflow-tasks/' + encodeURIComponent(held.task_id) + '/start', {expected_version:held.version},
-        '已接受启动请求。');
-      el('release').disabled = !current;
-      el('release').onclick = () => updateReservation('/tasks/' + encodeURIComponent(held.task_id) + '/cancel',
-        {expected_version:held.version, expected_turn_id:held.task_id}, '已取消占用。');
-    }
     if (!next) return;
-    const flows = next.workflows;
-    const hasTargets = Object.keys(kinds).some(k => supported(next.snapshot, k));
-    writable = current && hasTargets;
+    const held = next.availability?.pending;
+    const flows = next.workflows.slice();
+    if (held) {
+      // Keep the reserved name and steps even when another page changes the template.
+      const index = flows.findIndex(flow => held.workflow_id
+        ? flow.workflow_id === held.workflow_id : flow.name === held.name);
+      if (index < 0) flows.unshift(held);
+      else flows[index] = held;
+    }
+    const canEdit = current && Boolean(next.snapshot);
+    writable = canEdit && Object.keys(kinds).some(k => supported(next.snapshot, k));
     el('new').disabled = !writable;
     el('save').disabled = !writable;
     if (draft && editor.open) syncEditorChoices();
     el('status').textContent = !writable
-      ? '需取得当前机器人的有效地点或技能才能编辑。' : flows.length ? '' : '尚未保存工作流。';
+      ? '需取得当前机器人的有效地点或技能才能新建或保存工作流。' : flows.length ? '' : '尚未保存工作流。';
     for (const flow of flows) {
-      const row = node('div','','workflow-row'), info = node('div','');
-      info.append(node('strong', flow.name), node('p', flow.steps.map(describe).join(' → '), 'hint'));
-      const edit = actionButton('编辑', () => open(flow));
-      edit.disabled = !writable;
-      const reason = next.availability?.reason || (!current || !next.availability?.available ? '请刷新机器人状态。' : '');
-      const use = actionButton('选用此方案', () => {
-        if (reason) {el('selection-status').textContent = reason; return;}
-        updateReservation('/robots/' + encodeURIComponent(next.robot.binding_id) + '/workflows/' +
-          encodeURIComponent(flow.workflow_id) + '/reserve', {expected_version:flow.version}, '已选用方案。');
+      const selected = flow === held;
+      const row = node('div', '', selected ? 'workflow-row is-held' : 'workflow-row');
+      const info = node('div', '');
+      info.append(node('strong', flow.name));
+      if (selected) info.append(node('span', ' · 已占用', 'workflow-held-label'));
+      const steps = node('p', '', 'hint');
+      steps.id = 'workflow-summary-' + (flow.workflow_id || flow.task_id);
+      let issue = '';
+      flow.steps.forEach((step, index) => {
+        if (index) steps.append(' → ');
+        steps.append(describe(step));
+        if (canEdit && invalidStep(step)) {
+          const label = kinds[step.action]?.issue || '动作已失效';
+          steps.append(node('span', label, 'workflow-issue'));
+          if (!issue) issue = '第 ' + (index + 1) + ' 步的' + label + '，请编辑方案。';
+        }
       });
-      use.setAttribute('aria-disabled', String(Boolean(reason)));
-      const actions = node('div','','workflow-actions');
-      actions.append(edit, use);
+      info.append(steps);
+      const actions = node('div', '', 'workflow-actions');
+      if (selected) renderHeldActions(actions, held, current);
+      else renderTemplateActions(actions, flow, canEdit, issue, steps.id);
       row.append(info, actions);
       el('list').append(row);
     }
   }
-  async function updateReservation(url, body, success) {
+  function renderHeldActions(actions, held, current) {
+    const bindingId = detail.robot.binding_id;
+    const start = actionButton('开始执行', () => updateReservation('/robots/' + encodeURIComponent(bindingId) +
+      '/workflow-tasks/' + encodeURIComponent(held.task_id) + '/start', {expected_version:held.version},
+      '已接受启动请求。'), '');
+    start.id = 'workflow-start';
+    start.disabled = !current || !held.can_start;
+    start.title = held.can_start ? '' : '当前用户没有批准执行的权限。';
+    const release = actionButton('取消占用', () => updateReservation('/tasks/' + encodeURIComponent(held.task_id) +
+      '/cancel', {expected_version:held.version, expected_turn_id:held.task_id}, '已取消占用。'));
+    release.id = 'workflow-release';
+    release.disabled = !current;
+    actions.append(start, release);
+  }
+  function renderTemplateActions(actions, flow, canEdit, issue, summaryId) {
+    const {robot, availability} = detail;
+    const edit = actionButton('编辑', () => open(flow));
+    edit.disabled = !canEdit;
+    const reason = issue || availability?.reason ||
+      (!canEdit || !availability?.available ? '请刷新机器人状态。' : '');
+    const use = actionButton('选用此方案', () => {
+      if (reason) {el('selection-status').textContent = reason; return;}
+      updateReservation('/robots/' + encodeURIComponent(robot.binding_id) + '/workflows/' +
+        encodeURIComponent(flow.workflow_id) + '/reserve', {expected_version:flow.version});
+    });
+    use.disabled = Boolean(issue);
+    use.setAttribute('aria-disabled', String(Boolean(reason)));
+    if (issue) {
+      use.title = issue;
+      use.setAttribute('aria-describedby', summaryId);
+    }
+    actions.append(edit, use);
+  }
+  async function updateReservation(url, body, success = '') {
     if (changing) return;
     const bindingId = detail.robot.binding_id;
     const key = crypto.randomUUID();
     changing = true;
+    el('selection-status').textContent = '';
     try {
       await request(url, {method:'POST', headers:{'Content-Type':'application/json', 'Idempotency-Key':key},
         body:JSON.stringify(body)});
@@ -143,7 +181,8 @@ function createFleetWorkflows({request, node}) {
       item.append(actionButton('修改', () => {
         editing = i;
         el('action').value = step.action;
-        targets(step.args[kinds[step.action].arg]); drawSteps();
+        targets(kinds[step.action] ? step.args[kinds[step.action].arg] : undefined);
+        drawSteps();
       }), actionButton('移除', () => {
         draft.steps.splice(i,1); editing = -1; el('editor-status').textContent = ''; drawSteps();
       }));
@@ -153,7 +192,7 @@ function createFleetWorkflows({request, node}) {
     updateDraftValidity();
   }
   function open(flow) {
-    if (!writable || !detail) return;
+    if (!detail || (!flow && !writable)) return;
     draft = flow ? structuredClone(flow) : {name:'', steps:[]};
     editing = -1;
     el('editor-title').textContent = flow ? '编辑工作流' : '新建工作流';

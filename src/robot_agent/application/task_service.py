@@ -1045,7 +1045,8 @@ class TaskService:
         if holder:
             pending = None
             if holder["pending_steps"] is not None:
-                pending = {"task_id": holder["task_id"], "version": holder["version"], "name": holder["goal_text"],
+                pending = {"task_id": holder["task_id"], "workflow_id": holder["workflow_id"],
+                           "version": holder["version"], "name": holder["goal_text"],
                            "can_start": "approver" in context.roles,
                            "steps": [{"action": s["action"], "args": s["args"]} for s in json.loads(holder["pending_steps"])]}
             return "机器人在忙", pending, None

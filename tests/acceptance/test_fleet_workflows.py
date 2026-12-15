@@ -75,6 +75,7 @@ async def test_reserve_from_two_pages_and_release(configuration, postgres_store,
             assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
             assert (await web.get(url + "/workflow-availability", headers={"Authorization": "Bearer peer"})).status_code == 404
             pending = (await web.get(url + "/workflow-availability")).json()["pending"]
+            assert pending["workflow_id"] == flow["workflow_id"]
             denied = await web.post("/api/robot-agent/tasks/" + task_id + "/cancel",
                                     headers={"Authorization": "Bearer peer", "Idempotency-Key": "peer-cancel"},
                                     json={"expected_turn_id": task_id, "expected_version": pending["version"]})
@@ -89,15 +90,21 @@ async def test_reserve_from_two_pages_and_release(configuration, postgres_store,
             await page.reload()
             await open_fleet(page, "web")
             await page.locator('[data-binding-id="test-binding"]').click()
-            await expect(page.locator("#workflow-held-name")).to_have_text(source["name"])
-            await expect(page.locator("#workflow-held-steps li")).to_have_count(1)
-            await expect(page.locator("#workflow-list")).to_contain_text("后改的模板")
-            await page.get_by_role("button", name="选用此方案").dispatch_event("click")
-            await expect(page.locator("#workflow-selection-status")).to_have_text("机器人在忙")
+            held = page.locator("#workflow-list .workflow-row.is-held")
+            await expect(page.locator("#workflow-list .workflow-row")).to_have_count(1)
+            await expect(held.locator("strong")).to_have_text(source["name"])
+            await expect(held.locator("p")).to_have_text("移动到 · 研发桌一")
+            await expect(held).to_contain_text("已占用")
+            await expect(held.get_by_role("button", name="编辑")).to_have_count(0)
+            await expect(held.get_by_role("button", name="选用此方案")).to_have_count(0)
+            await expect(held.get_by_role("button", name="取消占用")).to_be_enabled()
+            await expect(page.locator("#workflow-selection-status")).to_be_empty()
             assert (await web.get("/api/robot-agent/tasks/" + task_id)).json()["state"] == "WAITING_START"
             await expect(page.get_by_role("button", name="开始执行")).to_be_disabled()
             await page.get_by_role("button", name="取消占用").click()
-            await expect(page.locator("#workflow-pending")).to_be_hidden()
+            await expect(held).to_have_count(0)
+            await expect(page.locator("#workflow-list")).to_contain_text("后改的模板")
+            await expect(page.get_by_role("button", name="选用此方案")).to_be_enabled()
             assert (await web.get("/api/robot-agent/tasks/" + task_id)).json()["state"] == "CANCELLED"
 
             again = await web.post(item + "/reserve", json={"expected_version": 2},
@@ -157,6 +164,102 @@ async def reserved_workflow(configuration, postgres_store, tmp_path, request):
         yield web, robot, url, item, held
 
 
+async def test_saved_workflows_recheck_each_step_on_fleet_updates(reserved_workflow, postgres_store):
+    web, robot, url, item, _ = reserved_workflow
+    capabilities = "/api/robot-agent/resources/capabilities/versions?binding_id=test-binding"
+    skills = {"pick_cola": "拿可乐", "open_door": "开门"}
+
+    async def report(available, waypoints):
+        await robot.send(json.dumps({"type": "readiness", "brain_skills": available, "waypoint_names": waypoints}))
+
+    (await web.post(capabilities, json={"entries": skills, "base_version": 1, "source_refs": ["TEST"]})).raise_for_status()
+    await report(list(skills), ["冰箱"])
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(channel="msedge")
+        try:
+            page = await browser.new_page()
+            await page.goto(str(web.base_url))
+            await open_fleet(page, "web")
+            await page.locator("#workflow-release").click()
+            await expect(page.locator("#robot-fields")).to_contain_text("open_door")
+            await page.locator("#workflow-new").click()
+            await page.locator("#workflow-name").fill("开门方案")
+            await page.locator("#workflow-action").select_option("vla_skill")
+            await page.locator("#workflow-target").select_option("open_door")
+            await page.locator("#workflow-confirm").click()
+            await page.locator("#workflow-save").click()
+
+            rows = page.locator("#workflow-list .workflow-row")
+            cola = rows.filter(has_text="取可乐")
+            door = rows.filter(has_text="开门方案")
+            use = cola.get_by_role("button", name="选用此方案")
+            other = door.get_by_role("button", name="选用此方案")
+            await expect(use).to_be_enabled()
+            await expect(other).to_be_enabled()
+            requests = []
+            page.on("request", lambda r: requests.append(r.url) if r.url.endswith("/reserve") else None)
+
+            # The registered label survives loss of the skill in the live report.
+            await report(["open_door"], ["冰箱"])
+            await expect(cola).to_contain_text("拿可乐")
+            await expect(cola.locator(".workflow-issue")).to_have_text("技能已失效")
+            await expect(use).to_be_disabled()
+            await expect(other).to_be_enabled()
+            await use.dispatch_event("click")
+            await expect(cola.get_by_role("button", name="编辑")).to_be_enabled()
+            denied = await web.post(item + "/reserve", json={"expected_version": 1},
+                                    headers={"Idempotency-Key": "invalid-skill"})
+            assert denied.status_code == 422 and denied.json()["detail"] == "SKILL_UNVERIFIED"
+            assert not await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard")
+
+            await report(list(skills), [])
+            await expect(cola.locator(".workflow-issue")).to_have_text("航点已失效")
+            await expect(use).to_be_disabled()
+            await expect(other).to_be_enabled()
+            await report(list(skills), ["冰箱"])
+            await expect(cola.locator(".workflow-issue")).to_have_count(0)
+            await expect(use).to_be_enabled()
+
+            # Removing the registration must also invalidate the step and preserve its original ID.
+            (await web.post(capabilities, json={"entries": {"open_door": "开门"}, "base_version": 2,
+                                                "source_refs": ["TEST"]})).raise_for_status()
+            await expect(cola).to_contain_text("pick_cola")
+            await expect(use).to_be_disabled()
+            await expect(other).to_be_enabled()
+            await cola.get_by_role("button", name="编辑").click()
+            await expect(page.locator("#workflow-editor-status")).to_contain_text("第 2 步")
+            await expect(page.locator("#workflow-save")).to_be_disabled()
+            await page.locator("#workflow-steps li").nth(1).get_by_role("button", name="修改").click()
+            await page.locator("#workflow-target").select_option("open_door")
+            await page.locator("#workflow-confirm").click()
+            await page.locator("#workflow-save").click()
+            await expect(cola).to_contain_text("开门")
+            await expect(use).to_be_enabled()
+            assert not requests
+
+            await other.click()
+            await expect(door.locator(".workflow-held-label")).to_contain_text("已占用")
+            await expect(rows).to_have_count(2)
+            await expect(page.locator("#workflow-selection-status")).to_be_empty()
+            await expect(door.get_by_role("button", name="选用此方案")).to_have_count(0)
+            await expect(door.get_by_role("button", name="取消占用")).to_be_enabled()
+            await page.set_viewport_size({"width": 390, "height": 844})
+            await expect(door.get_by_role("button", name="开始执行")).to_be_visible()
+            assert await door.evaluate("row => row.scrollWidth <= row.clientWidth")
+            await expect(use).to_have_attribute("aria-disabled", "true")
+            await use.dispatch_event("click")
+            await expect(page.locator("#workflow-selection-status")).to_have_text("机器人在忙")
+            await door.get_by_role("button", name="开始执行").click()
+            command = await next_command(robot)
+            assert command["args"] == {"skill_id": "open_door"}
+            await feedback(robot, command, "succeeded")
+            await expect(other).to_be_enabled()
+            assert len(requests) == 1
+            assert not await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard")
+        finally:
+            await browser.close()
+
+
 async def test_two_start_clicks_execute_reserved_steps_once(reserved_workflow, postgres_store):
     web, robot, url, item, held = reserved_workflow
     task_id = held["task_id"]
@@ -176,7 +279,10 @@ async def test_two_start_clicks_execute_reserved_steps_once(reserved_workflow, p
             for page in pages:
                 await page.goto(str(web.base_url))
                 await open_fleet(page, "web")
-                await expect(page.get_by_role("button", name="开始执行")).to_be_enabled()
+                held_row = page.locator("#workflow-list .workflow-row.is-held")
+                await expect(held_row.locator("strong")).to_have_text("取可乐")
+                await expect(held_row.locator("p")).to_have_text("移动到 · 冰箱 → 调用技能 · 拿可乐")
+                await expect(held_row.get_by_role("button", name="开始执行")).to_be_enabled()
 
             async def start_from(page):
                 async with page.expect_response(lambda r: r.url.endswith("/start")) as sent:
@@ -266,12 +372,12 @@ async def test_observer_sees_reservation_and_release_without_refresh(reserved_wo
                                     headers={"Idempotency-Key":"release-for-viewer"})
             cancel.raise_for_status()
             await expect(row).not_to_contain_text("平台已占用")
-            await expect(page.locator("#workflow-pending")).to_be_hidden()
+            await expect(page.locator("#workflow-list .workflow-row.is-held")).to_have_count(0)
             again = await web.post(item + "/reserve", json={"expected_version":1},
                                    headers={"Idempotency-Key":"reserve-for-viewer"})
             again.raise_for_status()
             await expect(row).to_contain_text("平台已占用")
-            await expect(page.locator("#workflow-pending")).to_be_visible()
+            await expect(page.locator("#workflow-list .workflow-row.is-held")).to_be_visible()
         finally:
             await browser.close()
 

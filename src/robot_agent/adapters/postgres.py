@@ -913,7 +913,13 @@ class SystemTaskTransaction(TaskTransaction):
         return await self.connection.fetchrow("""
             SELECT t.task_id, t.version, t.goal_text,
                    CASE WHEN t.state='WAITING_START' AND t.actor_id=$3 AND t.actor_kind=$4
-                        THEN p.steps END AS pending_steps
+                        THEN p.steps END AS pending_steps,
+                   CASE WHEN t.state='WAITING_START' AND t.actor_id=$3 AND t.actor_kind=$4 THEN (
+                       SELECT e.public_payload->>'workflow_id' FROM ra_task_events e
+                       WHERE (e.customer_id,e.task_id)=(t.customer_id,t.task_id)
+                         AND e.event_type='workflow_reserved'
+                       ORDER BY e.seq LIMIT 1
+                   ) END AS workflow_id
             FROM ra_execution_guard g JOIN ra_tasks t
                 ON (t.customer_id,t.task_id)=(g.customer_id,g.task_id)
             LEFT JOIN ra_plans p ON (p.customer_id,p.plan_id)=(t.customer_id,t.active_plan_id)
