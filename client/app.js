@@ -39,11 +39,9 @@ let credential = '', actorId = '',
   currentTask = null,
   page = 'home',
   rows = [],
-  nextBefore = null,
   stateCounts = null;
 let identityEpoch = 0,
-  selection = 0,
-  historyRequest = 0;
+  selection = 0;
 let pendingWrite = null,
   writing = false,
   polling = false,
@@ -199,8 +197,8 @@ const taskHistory = createTaskHistory({
   controlKey: row => [canStop(row), canExecutionAction(row, 'resume'), stopRequests.get(stopKey(row))?.error].join('|'),
   unauthorized: resetIdentity,
   onSummary(latest, counts) {
-    rows = latest.map(row => ({...row})); stateCounts = counts;
-    nextBefore = counts && totalTasks(counts) > latest.length ? latest.at(-1)?.queue_seq : null;
+    rows = latest;
+    stateCounts = counts;
     renderHistory(false);
   }
 });
@@ -602,7 +600,8 @@ function renderHistory(refreshControls = true) {
       stateCounts === null ? '尚未取得任务列表。' : '当前没有已加载的任务。';
     $('recent').append(node('p', message, 'empty'));
   }
-  const threads = currentTask?.state === 'IDLE' ? [{...currentTask, goal_text: '新会话'}, ...shown] : shown;
+  const draft = currentTask?.state === 'IDLE' && !shown.some(row => row.task_id === currentTask.task_id);
+  const threads = draft ? [{...currentTask, goal_text: '新会话'}, ...shown] : shown;
   $('thread-history').replaceChildren(...threads.slice(0, 6).map(row => {
     const button = node('button', '', 'thread-row');
     button.append(node('span', row.goal_text), node('small', taskState(row)));
@@ -617,56 +616,10 @@ function renderHistory(refreshControls = true) {
   $('active-count').textContent = stateCounts ? stateCounts.RUNNING || 0 : unknown;
 }
 
-function rememberTask(view, submittedHere) {
-  // A detail can belong to a different user whose plan this user may approve.
-  const previous = rows.find(row => row.task_id === view.task_id);
-  if (previous && (view.turn_seq < previous.turn_seq ||
-      (previous.turn_id === view.turn_id && previous.version > view.version))) return;
-  if (previous && previous.turn_id === view.turn_id && previous.version === view.version) {
-    Object.assign(previous, view);
-    renderHistory();
-    return;
-  }
-  if (!previous && !submittedHere) {
-    stateCounts = null;
-  } else {
-    // Update exact totals locally only when the last snapshot covered all rows.
-    // With partial history a replay can return a task outside the loaded pages.
-    if (stateCounts && nextBefore === null && rows.length === totalTasks(stateCounts) &&
-        (!previous || stateCounts[previous.state] > 0)) {
-      if (previous) stateCounts[previous.state]--;
-      stateCounts[view.state] = (stateCounts[view.state] || 0) + 1;
-    } else {
-      stateCounts = null;
-    }
-    if (previous) Object.assign(previous, view);
-    else rows.unshift({...view});
-  }
-  renderHistory();
-}
-
-async function loadHistory() {
-  if (!credential || page === 'tasks') return;
-  const request = ++historyRequest;
-  try {
-    const data = await api('/tasks?limit=20');
-    if (request !== historyRequest) return;
-    notifyNewTaskErrors(rows, data.tasks);
-    rows = data.tasks;
-    nextBefore = data.next_before;
-    stateCounts = data.state_counts;
-    $('notice').textContent = '';
-    renderHistory();
-  } catch (error) {
-    if (request === historyRequest) $('notice').textContent = '任务状态未更新。' + error.message;
-  }
-}
-
 function resetIdentity() {
   taskHistory.reset();
   stopFleetStream();
   identityEpoch++;
-  historyRequest++;
   fleetError = '';
   fleetDetailKey = null;
   fleetButtons.clear();
@@ -690,7 +643,6 @@ function resetIdentity() {
   writing = false;
   blankTask();
   rows = [];
-  nextBefore = null;
   stateCounts = null;
   $('connection-status').textContent = '尚未连接';
   board.reset();
@@ -719,7 +671,7 @@ $('settings-form').onsubmit = async event => {
     credential = candidate;
     actorId = identity.actor_id;
     $('connection-status').textContent = '已连接 · ' + identity.actor_id;
-    renderHistory();
+    void taskHistory.connect();
     if (page === 'settings') location.hash = 'home';
     else navigate();
   } catch (error) {
@@ -993,10 +945,7 @@ function navigate() {
     fleetError = '';
     fleetDetailKey = null;
   }
-  if (page === 'tasks') {
-    historyRequest++;
-    taskHistory.enter();
-  } else if (page === 'home' || page === 'chat') loadHistory();
+  if (page === 'tasks') taskHistory.enter();
 }
 
 const legacyReasons = {
@@ -1239,6 +1188,7 @@ async function openTask(id, focusAnswer = false, loadedView = null) {
     const view = loadedView || await api('/tasks/' + encodeURIComponent(id));
     if (ticket === selection) {
       renderConversation(view);
+      renderHistory();
       if (canSendMessage(view)) $('goal').focus();
     }
   } catch (error) {
@@ -1250,18 +1200,17 @@ async function acceptSubmission(view, attempt) {
   if (submission === attempt) submission = null;
   pendingWrite = null;
   board.observe(view, true);
-  rememberTask(view, true);
   if (showReply) {
     draftRobotId = null;
     if ($('goal').value.trim() === attempt.goal) $('goal').value = '';
     $('error').textContent = ''; renderConversation(view);
+    renderHistory();
   }
   if (attempt.stopRequested) {
     if (view.interaction?.can_pause || view.interaction?.cancel_unstarted_plan_id) await stopTask(view);
     else if (canStop(view) && showReply) $('notice').textContent = '任务状态已变化，请核对当前操作后决定是否停止。';
   }
   if (page === 'home') board.load();
-  loadHistory();
 }
 
 async function lookupSubmission(attempt = submission) {
@@ -1298,7 +1247,6 @@ async function refreshCurrentTask() {
     $('error').textContent = '';
     renderConversation(view);
     board.observe(view, rows.some(row => row.task_id === id));
-    rememberTask(view, false);
   } catch (error) {
     if (ticket === selection) $('error').textContent = '任务状态未更新。' + error.message;
   }
@@ -1309,7 +1257,6 @@ async function queryActionTask(operation, epoch, fromBoard) {
     const view = await api('/tasks/' + encodeURIComponent(operation.task.task_id));
     if (epoch !== identityEpoch) return;
     board.observe(view, rows.some(row => row.task_id === view.task_id));
-    rememberTask(view, false);
     if (currentTask?.task_id === view.task_id) renderConversation(view);
   } catch (error) {
     if (epoch !== identityEpoch) return;
@@ -1388,11 +1335,9 @@ async function write(path, payload, audioFile, fromBoard = false) {
     if (attempt) { await acceptSubmission(view, attempt); return; }
     pendingWrite = null;
     board.observe(view, rows.some(row => row.task_id === view.task_id));
-    rememberTask(view, false);
     if (ticket === selection && !fromBoard) renderConversation(view);
     if (fromBoard) board.announce('已提交「' + view.goal_text + '」的批准决定，当前状态：' + (states[view.state] || view.state) + '。');
     if (page === 'home') board.load();
-    loadHistory();
   } catch (error) {
     if (operation) saveActionAttempt(operation.key, error.status >= 400 && error.status < 500 ? 'rejected' : 'unknown', requestErrorReason(error));
     if (epoch === identityEpoch && (ticket === selection || (attempt && attempt.ticket === selection))) {
@@ -1446,7 +1391,6 @@ async function executionControl(task, operation) {
   const observe = view => {
     if (epoch !== identityEpoch) return;
     board.observe(view, rows.some(row => row.task_id === id));
-    rememberTask(view, false);
     if (currentTask?.task_id === id &&
         (view.turn_seq > currentTask.turn_seq || (view.turn_id === currentTask.turn_id && view.version >= currentTask.version))) {
       renderConversation(view);
@@ -1463,7 +1407,6 @@ async function executionControl(task, operation) {
       $('error').textContent = '';
       $('notice').textContent = operation === 'pause' ? '已受理停止请求。' : '继续请求已受理。';
       if (page === 'home') board.load();
-      loadHistory();
     }
   } catch (error) {
     if (epoch === identityEpoch) {
@@ -1493,7 +1436,6 @@ async function stopTask(task) {
   const observe = view => {
     if (epoch !== identityEpoch) return;
     board.observe(view, rows.some(row => row.task_id === id));
-    rememberTask(view, false);
     if (currentTask?.task_id === id) renderConversation(view);
   };
   try {
@@ -1513,7 +1455,6 @@ async function stopTask(task) {
     if (currentTask?.task_id === id) $('error').textContent = '';
     $('notice').textContent = '';
     if (page === 'home') board.load();
-    loadHistory();
   } catch (error) {
     if (epoch === identityEpoch) {
       // A newer status query can confirm cancellation before a lost POST reply
@@ -1708,8 +1649,7 @@ document.addEventListener('keydown', event => {
   } else if (event.key === 'Escape' && page === 'chat') conversation(false);
 });
 window.addEventListener('hashchange', navigate);
-window.addEventListener('pagehide', () => { taskHistory.leave(); stopRecording(); });
-window.addEventListener('pageshow', event => { if (event.persisted && page === 'tasks') taskHistory.enter(); });
+window.addEventListener('pagehide', stopRecording);
 setInterval(async () => {
   if (!credential || !currentTask || polling || writing || submission?.ticket === selection || $('conversation').hidden) return;
   const ticket = selection,
@@ -1722,9 +1662,7 @@ setInterval(async () => {
     renderConversation(view);
     if (changed) {
       board.observe(view, rows.some(row => row.task_id === view.task_id));
-      rememberTask(view, false);
       if (page === 'home') board.load();
-      loadHistory();
     }
   } catch (error) {
     if (ticket === selection) $('error').textContent = '任务状态未更新。' + error.message;

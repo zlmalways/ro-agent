@@ -51,7 +51,16 @@ async def test_task_list_pages_receives_changes_and_recovers(configuration, post
         try:
             context = await browser.new_context(viewport={"width": 1280, "height": 720})
             page = await context.new_page()
-            errors, reads = [], []
+            errors, reads, streams = [], [], []
+
+            def note_read(request):
+                url = urlsplit(request.url)
+                if request.method == "GET" and url.path == TASKS:
+                    reads.append(url.query)
+                elif url.path == TASKS + "/stream":
+                    streams.append(request)
+
+            page.on("request", note_read)
             page.on("pageerror", lambda exc: errors.append(str(exc)))
             await page.goto(str(web.base_url))
             await page.get_by_role("link", name="设置").click()
@@ -59,15 +68,18 @@ async def test_task_list_pages_receives_changes_and_recovers(configuration, post
             await page.get_by_role("button", name="连接服务").click()
             await expect(page.locator("#connection-status")).to_contain_text("已连接")
 
-            def note_read(request):
-                url = urlsplit(request.url)
-                if request.method == "GET" and url.path == TASKS:
-                    reads.append(url.query)
-            page.on("request", note_read)
-            await page.get_by_role("link", name="任务", exact=True).click()
+            threads = page.locator("#thread-history .thread-row")
             rows = page.locator("#history .history-row")
+            await expect(threads).to_have_count(6)
+            await expect(threads.first).to_contain_text("列表任务 44")
+            await page.locator('nav a[href="#robots"]').click()
+            await follow_up(web, ids[-1], "舰队页面收到的更新")
+            await expect(threads.first).to_contain_text("舰队页面收到的更新")
+            await expect(rows).to_have_count(0)
+            assert reads == ["limit=20"] and len(streams) == 1
+            await page.get_by_role("link", name="任务", exact=True).click()
             await expect(rows).to_have_count(20)
-            assert reads == ["limit=20"]
+            assert reads == ["limit=20"] and len(streams) == 1
             assert await rows.first.get_attribute("data-task-id") == ids[-1]
             await page.locator("#history-boundary").scroll_into_view_if_needed()
             await expect(rows).to_have_count(40)
@@ -81,6 +93,7 @@ async def test_task_list_pages_receives_changes_and_recovers(configuration, post
             new_id = await submit(web, "翻页期间的新任务")
             banner = page.locator("#history-new")
             await expect(banner).to_contain_text("1 条新任务")
+            await expect(threads.first).to_contain_text("翻页期间的新任务")
             assert await rows.count() == 40 and await page.evaluate("scrollY") == y
             assert await unchanged.evaluate("node => node.isConnected")
 
@@ -101,6 +114,16 @@ async def test_task_list_pages_receives_changes_and_recovers(configuration, post
             await expect(rows).to_have_count(46)
             displayed = await rows.evaluate_all("nodes => nodes.map(node => node.dataset.taskId)")
             assert displayed == [ids[-29], new_id, ids[-28], *(item for item in reversed(ids) if item not in {ids[-29], ids[-28]})]
+            await page.locator('nav a[href="#settings"]').click()
+            await expect(page.locator("#settings")).to_be_visible()
+            assert len(streams) == 2
+            await page.get_by_label("访问凭据").fill("other")
+            await expect(threads).to_have_count(0)
+            await expect(rows).to_have_count(0)
+            await page.get_by_role("button", name="连接服务").click()
+            await expect(threads).to_have_count(1)
+            await expect(threads.first).to_contain_text("其他用户任务")
+            assert len(streams) == 3
             assert not errors
         finally:
             await browser.close()

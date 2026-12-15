@@ -1,6 +1,6 @@
 'use strict';
 
-// The task page keeps its own loaded range. Home and chat can read their first page independently.
+// The signed-in session owns the stream. The task page only owns rendering and scrolling.
 function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors, onSummary, unauthorized}) {
   const byId = id => document.getElementById(id);
   const list = byId('history'), boundary = byId('history-boundary'), retry = byId('history-retry');
@@ -10,7 +10,7 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
   let feedbackTimer;
   const pageSize = 20;
   const records = new Map(), pending = new Map(), rendered = new Map();
-  let cursor = null, counts = null, active = false, stream = null, reconnect = null;
+  let cursor = null, counts = null, listOpen = false, stream = null, reconnect = null;
   let loading = false, ready = false, pageError = false, retryMore = false, connectionError = '';
   const buffered = new Map();
   let bufferedCounts = null;
@@ -27,13 +27,14 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
   }
 
   function updateRefreshAvailability() {
-    refresh.disabled = !active || !token();
+    refresh.disabled = !listOpen || !token();
     refresh.setAttribute('aria-disabled', String(refresh.disabled || refresh.dataset.feedback === 'busy'));
   }
 
-  function atTop() { return window.scrollY < 80; }
+  function atTop() { return (listOpen ? window.scrollY : savedY) < 80; }
   function order(rows) { return rows.sort((a, b) => b.queue_seq - a.queue_seq); }
   function paint() {
+    if (!listOpen) return;
     updateRefreshAvailability();
     const ordered = Array.from(records.values());
     let slot = list.firstElementChild;
@@ -101,7 +102,7 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
   }
 
   async function readPage(more = false) {
-    if (!active || !token() || loading || (more && (cursor === null || !ready))) return;
+    if (!token() || loading || (more && (!listOpen || cursor === null || !ready))) return;
     const id = ++requestId;
     loading = true; pageError = false; retryMore = more; paint();
     // The cursor marks how far the reader loaded, even if a conversation moves to the top.
@@ -112,7 +113,7 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
     try {
       do {
         result = await api('/tasks?limit=' + pageSize + (before === null ? '' : '&before=' + before));
-        if (id !== requestId || !active) return;
+        if (id !== requestId) return;
         incoming.push(...result.tasks);
         before = result.next_before;
       } while (!more && before !== null && before > floor);
@@ -120,7 +121,7 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
         const defer = records.size > 0 && !atTop();
         const top = Array.from(records.values()).reduce((max, row) => Math.max(max, row.queue_seq), 0);
         const old = new Map(records), held = new Set(pending.keys());
-        const anchor = defer ? Array.from(rendered.values()).find(({el}) => el.getBoundingClientRect().bottom > 0) : null;
+        const anchor = listOpen && defer ? Array.from(rendered.values()).find(({el}) => el.getBoundingClientRect().bottom > 0) : null;
         const anchorY = anchor?.el.getBoundingClientRect().top;
         records.clear(); pending.clear();
         for (const row of incoming) {
@@ -138,9 +139,13 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
       }
       counts = result.state_counts; cursor = before; ready = true;
     } catch {
-      if (id === requestId && active) pageError = true;
+      if (id === requestId) {
+        pageError = true;
+        // A failed first read must not leave the sidebar buffering updates forever.
+        if (!ready) stream?.abort();
+      }
     } finally {
-      if (id === requestId && active) {
+      if (id === requestId) {
         loading = false;
         if (!more && refresh.dataset.feedback === 'busy') {
           if (pageError) setRefreshFeedback('error', '列表刷新失败，请重试。');
@@ -155,8 +160,8 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
         publish();
         if (more && refresh.dataset.feedback === 'busy') {
           void readPage();
-        } else if (!pageError && cursor !== null && boundary.getBoundingClientRect().top <= innerHeight + 80) {
-          requestAnimationFrame(() => { if (active && ready && !pageError && boundary.getBoundingClientRect().top <= innerHeight + 80) readPage(true); });
+        } else if (listOpen && !pageError && cursor !== null && boundary.getBoundingClientRect().top <= innerHeight + 80) {
+          requestAnimationFrame(() => { if (listOpen && ready && !pageError && boundary.getBoundingClientRect().top <= innerHeight + 80) readPage(true); });
         }
       }
     }
@@ -169,8 +174,8 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
   }
 
   async function connect() {
+    if (!token() || stream) return;
     disconnect();
-    if (!active || !token()) return;
     const ctl = new AbortController();
     stream = ctl; ready = false; pageError = false;
     let silence, unavailable = false;
@@ -204,51 +209,55 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
           }
         }
       }
-    } catch { /* Reconnect below, unless navigation already closed this connection. */ }
+    } catch { /* Retry only while this connection still belongs to the session. */ }
     finally {
       clearTimeout(silence);
-      if (stream === ctl && active) {
+      if (stream === ctl) {
         disconnect(); connectionError = unavailable ? '当前服务尚未启用实时更新，可手动刷新。' : '实时连接中断，正在重新连接。';
-        if (unavailable || (!records.size && !ready) || refresh.dataset.feedback === 'busy') void readPage();
+        if (unavailable || (!records.size && !ready && !pageError) || refresh.dataset.feedback === 'busy') void readPage();
         paint(); if (!unavailable) reconnect = setTimeout(connect, 2500);
       }
     }
   }
 
   function enter() {
-    if (active) return;
-    active = true;
-    window.scrollTo(0,savedY);
+    if (listOpen) return;
+    listOpen = true;
     paint();
+    window.scrollTo(0, savedY);
     observer = new IntersectionObserver(entries => {
       if (entries.some(e => e.isIntersecting) && !pageError) void readPage(true);
     }, {rootMargin:'0px 0px 80px 0px'});
     observer.observe(boundary);
-    void connect();
   }
   function leave() {
-    if (!active) return;
-    savedY = window.scrollY; active = false;
-    observer?.disconnect(); observer = null; disconnect(); setRefreshFeedback('idle');
+    if (!listOpen) return;
+    savedY = window.scrollY; listOpen = false;
+    observer.disconnect(); observer = null; setRefreshFeedback('idle');
   }
   function reset() {
-    leave(); records.clear(); pending.clear(); cursor = null; counts = null;
-    ready = false; pageError = false; connectionError = ''; savedY = 0; paint();
+    disconnect();
+    records.clear(); pending.clear(); rendered.clear(); list.replaceChildren();
+    cursor = null; counts = null; ready = false; pageError = false; connectionError = ''; savedY = 0;
+    setRefreshFeedback('idle');
+    paint();
   }
   window.addEventListener('offline', () => {
-    if (!active || !token()) return;
+    if (!token()) return;
     disconnect(); ready = false;
     if (refresh.dataset.feedback === 'busy') setRefreshFeedback('error', '网络已断开。');
     connectionError = '实时连接中断，等待网络恢复。'; paint();
   });
-  window.addEventListener('online', () => { if (active && token()) void connect(); });
+  window.addEventListener('online', connect);
+  window.addEventListener('pagehide', disconnect);
+  window.addEventListener('pageshow', event => { if (event.persisted) void connect(); });
   newer.onclick = () => {
     for (const row of pending.values()) records.set(row.task_id,row);
     pending.clear(); reorder(); window.scrollTo(0,0); publish();
   };
   retry.onclick = () => readPage(retryMore);
   refresh.onclick = () => {
-    if (!active || !token() || refresh.dataset.feedback === 'busy') return;
+    if (!listOpen || !token() || refresh.dataset.feedback === 'busy') return;
     if (!navigator.onLine) { setRefreshFeedback('error', '网络已断开。'); return; }
     setRefreshFeedback('busy');
     // An active full read can confirm this click; after a pagination read, refresh the whole loaded range.
@@ -256,5 +265,5 @@ function createTaskHistory({api, base, token, taskRow, controlKey, notifyErrors,
     if (connectionError) void connect();
     else if (ready || pageError || !stream) void readPage();
   };
-  return {enter, leave, reset, refreshControls: () => { if (active) paint(); }};
+  return {connect, enter, leave, reset, refreshControls: paint};
 }
