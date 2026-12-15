@@ -20,6 +20,11 @@ from robot_agent.domain.transitions import TERMINAL_TASK_STATES
 from robot_agent.application.fleet_updates import CustomerUpdates
 
 
+# PostgreSQL must see the fixed state list to use the partial index even with a generic plan.
+# Only domain constants belong here. Runtime data stays parameterized.
+_TERMINAL_STATES_SQL = ", ".join(f"'{state}'" for state in sorted(TERMINAL_TASK_STATES))
+
+
 # Live report payloads are read from the active command connection.
 _BINDING_COLUMNS = (
     "customer_id, binding_id, wire_robot_id, credential_ref, allowed_capabilities, enabled, "
@@ -835,7 +840,7 @@ class SystemTaskTransaction(TaskTransaction):
 
     async def list_disabled_task_ids(self) -> list[str]:
         # Match _abandon_if_disabled: ownership, active plan, planning, then explicit request.
-        rows = await self.connection.fetch("""
+        rows = await self.connection.fetch(f"""
             SELECT t.task_id FROM ra_tasks t
             LEFT JOIN ra_execution_guard g ON g.customer_id=t.customer_id
                 AND g.task_id=t.task_id AND g.deployment_id=$1
@@ -845,8 +850,8 @@ class SystemTaskTransaction(TaskTransaction):
                 g.binding_id, p.snapshot->>'robot_binding_id',
                 CASE WHEN t.state='PLANNING' THEN t.planning_robot_id END,
                 t.requested_robot_binding_id)
-            WHERE NOT b.enabled AND t.state <> ALL($2::text[])
-            ORDER BY t.queue_seq""", self.deployment_id, list(TERMINAL_TASK_STATES))
+            WHERE NOT b.enabled AND t.state NOT IN ({_TERMINAL_STATES_SQL})
+            ORDER BY t.queue_seq""", self.deployment_id)
         return [row["task_id"] for row in rows]
 
     async def has_earlier_dispatch(self, task, binding_id):

@@ -71,6 +71,30 @@ async def test_disabled_query_uses_current_robot_and_excludes_finished_tasks(pos
         assert not tx.loaded_versions
 
 
+async def test_queue_queries_skip_large_finished_history_with_generic_plans(postgres_store):
+    async with postgres_store.system_unit_of_work() as tx:
+        conn = tx.connection
+        await _store_task(tx, "pending", "RECEIVED", requested="test-binding")
+        await conn.execute("""
+            INSERT INTO ra_tasks (customer_id, task_id, conversation_id, turn_seq, actor_kind, actor_id,
+                                  goal_text, state, version, unit_id)
+            SELECT 'test-customer', 'old-' || n, 'pending', n + 1, 'user', 'test-user',
+                   'TEST history', 'SUCCEEDED', 1, 'unit-' || n
+            FROM generate_series(1, 5000) n""")
+        await conn.execute("UPDATE ra_robot_bindings SET enabled=false WHERE binding_id='test-binding'")
+        await conn.execute("ANALYZE ra_tasks")
+        await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+        queries = []
+        with conn.query_logger(queries.append):
+            assert await tx.list_pending_task_ids() == ["pending"]
+            assert await tx.list_disabled_task_ids() == ["pending"]
+            await asyncio.sleep(0)  # asyncpg schedules query-log callbacks on the event loop.
+        assert len(queries) == 2
+        for query in queries:
+            plan = await conn.fetch("EXPLAIN (COSTS OFF) " + query.query, *query.args)
+            assert any("ra_unfinished_queue" in line[0] for line in plan), plan
+
+
 async def test_binding_cleanup_locks_and_loads_only_unfinished_tasks(postgres_store):
     binding = {"customer_id": CONTEXT.customer_id, "binding_id": "test-binding"}
     async with postgres_store.system_unit_of_work() as tx:
