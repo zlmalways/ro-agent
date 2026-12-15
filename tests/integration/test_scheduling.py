@@ -449,17 +449,59 @@ async def test_workflow_start_and_resume_use_reserved_robot_without_a_poll(fleet
         await service.pause_execution(context, task.task_id, task.version, f"stop-{index}", **target)
         await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": command_id, "state": "failed"})
         paused = await service.get(context, task.task_id)
-        assert paused.state == "PAUSED" and sessions["A"].allocation is allocation
-        resume = (context, task.task_id, paused.version, f"resume-{index}")
-        result = await service.resume_execution(*resume, **target)
-        await service.resume_execution(*resume, **target)
-        sent = [frame["skill"] for frame in frames["A"] if frame["type"] == "command"]
-        assert sent == ["move_to", "vla_skill"] and not frames["B"]
         if index == 0:
+            assert paused.state == "PAUSED" and sessions["A"].allocation is allocation
+            assert paused.interaction["can_end_execution"] and paused.interaction["can_resume_execution"]
+            resume = (context, task.task_id, paused.version, "resume")
+            result = await service.resume_execution(*resume, **target)
+            await service.resume_execution(*resume, **target)
             assert result.state == "RUNNING" and sessions["A"].allocation is allocation
         else:
-            assert result.state == "COMPLETED_WITH_SKIPS" and sessions["A"].allocation is None
+            assert paused.state == "COMPLETED_WITH_SKIPS" and sessions["A"].allocation is None
+            assert paused.skipped_steps == ("s1", "s2")
+            assert paused.interaction["can_message"] and not paused.interaction["can_end_execution"]
+            assert not paused.interaction["can_resume_execution"]
+        sent = [frame["skill"] for frame in frames["A"] if frame["type"] == "command"]
+        assert sent == ["move_to", "vla_skill"] and not frames["B"]
     assert not await postgres_store.pool.fetchval("SELECT EXISTS (SELECT 1 FROM ra_execution_guard)")
+
+
+@pytest.mark.parametrize("receipt", ["failed", "succeeded"])
+async def test_last_action_stop_waits_for_definitive_receipt_and_releases_once(fleet, postgres_store, receipt):
+    service, robot, _, _, sessions, frames, connect = fleet
+    await connect("A")
+    first = await submit_and_plan(service, USER, INPUT, "stop-last")
+    await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": frames["A"][0]["cmd_id"], "state": "succeeded"})
+    await service._dispatch_pending(wait_for_send=True)
+    task = await service.get(USER, first.task_id)
+    command_id = task.result_summary[-1]["command_id"]
+    target = dict(expected_turn_id=task.turn_id, plan_id=task.plan_id, expected_command_id=command_id)
+    request = (USER, task.task_id, task.version, "stop-last-action")
+    waiting = await service.pause_execution(*request, **target)
+    assert waiting.state == "PAUSE_REQUESTED" and not waiting.interaction["can_resume_execution"]
+    assert waiting.interaction["resume_next_step_id"] is None
+    service.command_timeout_seconds = 0
+    await service.expire_commands("test-deployment")
+    waiting = await service.get(USER, first.task_id)
+    assert waiting.result_summary[-1]["outcome"] == "RESULT_UNKNOWN"
+    assert waiting.state == "PAUSE_REQUESTED" and waiting.allocation_robot_binding_id == "test-binding"
+    assert not waiting.skipped_steps
+
+    event = {"type": "cmd_status", "cmd_id": command_id, "state": receipt}
+    await robot.handle(sessions["A"], event)
+    await robot.handle(sessions["A"], event)
+    final = await service.pause_execution(*request, **target)
+    assert final.state == ("SUCCEEDED" if receipt == "succeeded" else "COMPLETED_WITH_SKIPS")
+    assert final.skipped_steps == (() if receipt == "succeeded" else (task.plan_steps[-1]["step_id"],))
+    assert [item["outcome"] for item in final.result_summary] == ["SUCCEEDED", receipt.upper()]
+    assert not final.allocation_robot_binding_id and sessions["A"].allocation is None
+    assert final.interaction["can_message"] and not final.interaction["can_resume_execution"]
+    assert not final.interaction["can_end_execution"]
+    assert not await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard")
+    assert [frame["type"] for frame in frames["A"]] == ["command", "command", "cancel"]
+    with pytest.raises(ConflictError, match="EXECUTION_NOT_RESUMABLE"):
+        await service.resume_execution(USER, task.task_id, final.version, "stale-resume",
+                                       **dict(target, expected_command_id=""))
 
 
 async def test_busy_sole_robot_keeps_second_task_waiting_until_first_finishes(fleet, postgres_store):

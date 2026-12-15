@@ -2,7 +2,7 @@
 
 // Render only this user's persisted work. The existing task dialog owns answers and decisions.
 function createHomeBoard({request, openTask, approve, node, taskError, errorCard, notifyNewTaskErrors, taskState, actionStatus, cancellationMessage,
-                          stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage}) {
+                          stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage, resumeLabel}) {
   const boxes = {
     questions: document.getElementById('home-questions'),
     approvals: document.getElementById('home-approvals'),
@@ -120,16 +120,16 @@ function createHomeBoard({request, openTask, approve, node, taskError, errorCard
         stop.disabled = !canExecutionAction(task, 'pause');
         actions.append(stop);
       }
-      if (running && ['PAUSE_REQUESTED', 'PAUSED'].includes(task.state)) {
-        const resume = button(task.state === 'PAUSE_REQUESTED' ? '等待当前动作结束' :
-          task.interaction?.resume_next_step_id ? '▶ 继续后续动作' : '确认结束本轮', () => executionControl(task, 'resume'), true);
+      const label = running && resumeLabel(task);
+      if (label) {
+        const resume = button(label, () => executionControl(task, 'resume'), true);
         resume.disabled = !canExecutionAction(task, 'resume');
         actions.append(resume);
-        if (task.interaction?.can_end_execution) {
-          const end = button('结束本轮任务', () => stopTask(task));
-          end.disabled = !canStop(task);
-          actions.append(end);
-        }
+      }
+      if (running && task.interaction?.can_end_execution) {
+        const end = button('结束本轮任务', () => stopTask(task));
+        end.disabled = !canStop(task);
+        actions.append(end);
       }
     }
     article.append(actions);

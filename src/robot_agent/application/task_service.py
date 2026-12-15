@@ -20,8 +20,8 @@ from .scheduling import AllocationResult, schedule
 from .executor import Executor
 from .preflight import Preflight, approval_covers
 from robot_agent.domain.transitions import (
-    EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resume_execution, completed_state,
-    inflight_commands, is_abandoned, remaining_steps, step_outcomes_at_restart, uncertain_execution,
+    EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resume_execution, inflight_commands,
+    is_abandoned, next_step_after_pause, resolve_pause, step_outcomes_at_restart, uncertain_execution,
 )
 
 
@@ -195,7 +195,7 @@ class TaskService:
         elif task.state in EXECUTION_PAUSE_STATES and task.pause_result:
             pause_key = task.pause_result["request_key"]
             if task.state == "PAUSE_REQUESTED":
-                await record("execution-pausing:" + pause_key, "已暂停后续步骤，正在请求结束当前动作，等待机器人回报结果。")
+                await record("execution-pausing:" + pause_key, "正在停止当前动作，等待机器人回报结果。")
             else:
                 target = next((item for item in task.commands if item.command_id == task.pause_command_id), None)
                 text = ("当前动作已报告成功。" if target and target.outcome == "SUCCEEDED" else
@@ -796,7 +796,7 @@ class TaskService:
                 if latest.pause_result and latest.pause_result.get("request_key") == request_key:
                     await self._persist(tx, ChangeSet(replace(latest, pause_result=result, version=latest.version + 1)))
                 await tx.append_event(task.task_id, TaskEvent("execution_pause_delivery", result))
-        return await self.get(context, conversation_id)
+        return await self.get_turn(context, conversation_id, expected_turn_id)
 
     async def resume_execution(self, context, conversation_id, expected_version, request_key, *,
                                expected_turn_id, plan_id, expected_command_id):
@@ -846,13 +846,8 @@ class TaskService:
                 raise PreflightBlocked("REVALIDATION_REQUIRED")
             if await tx.approvals(current) != approvals or check.records[-1].rule_or_policy_version != self.policy.version:
                 raise PreflightBlocked("APPROVAL_CHANGED")
-            skipped = current.skipped_steps
-            skipped_now = current.pause_step_id if current.pause_step_id not in current.completed else ""
-            if skipped_now and skipped_now not in skipped:
-                skipped += (skipped_now,)
-            changed = replace(current, skipped_steps=skipped, pause_step_id="", pause_command_id="",
-                              pause_result=None, reason_code="", version=current.version + 1)
-            changed = replace(changed, state="READY" if remaining_steps(changed) else completed_state(changed))
+            changed = replace(resolve_pause(current, resume=True), version=current.version + 1)
+            skipped_now = current.pause_step_id if changed.skipped_steps != current.skipped_steps else ""
             await self._persist(tx, ChangeSet(changed, decisions=check.records))
             await tx.put_request(context.customer_id, context.actor_id, request_key, digest,
                                  current.task_id, "resume_execution")
@@ -860,16 +855,12 @@ class TaskService:
                 "request_key": request_key, "actor_kind": context.actor_kind, "actor_id": context.actor_id,
                 "plan_id": plan_id,
                 "pause_command_id": current.pause_command_id, "skipped_step_id": skipped_now,
-                "next_step_id": remaining_steps(changed)[0].step_id if remaining_steps(changed) else None}))
+                "next_step_id": next_step_after_pause(current)}))
             await tx.append_message(current.customer_id, conversation_id, current.task_id, "assistant", "assistant_text",
                                     ("按你的选择跳过当前动作，" if skipped_now else "当前动作记录已保留，")
-                                    + ("继续执行后续步骤。" if changed.state == "READY" else "本轮执行已结束。"),
+                                    + "继续执行后续步骤。",
                                     message_id=current.task_id + ":execution-resume:" + request_key)
-            if changed.state in TERMINAL_TASK_STATES:
-                await self._release_unstarted(tx, changed)
-                command = None
-            else:
-                command = await self._admit_execution(tx, changed, keep_allocation=True)
+            command = await self._admit_execution(tx, changed, keep_allocation=True)
         await self._wait_for_command_write(command)
         return await self.get_turn(context, conversation_id, expected_turn_id)
 
@@ -1363,9 +1354,10 @@ class TaskService:
             if pausing and not task.cancel_requested and not task.advancement_stopped:
                 # A stop can win the final write gate. NOT_SENT proves this
                 # target never started; an ambiguous send still needs a receipt.
-                ended = updated.dispatch_state == "NOT_SENT" or updated.outcome in {"SUCCEEDED", "FAILED"}
-                state = "PAUSED" if ended else "PAUSE_REQUESTED"
-                changed = replace(changed, state=state)
+                if updated.dispatch_state == "NOT_SENT":
+                    changed = resolve_pause(changed)
+                else:
+                    changed = replace(changed, state="PAUSE_REQUESTED")
             else:
                 reason = error_code(observation.reason_code, "SEND_FAILED" if observation.may_have_sent else "SEND_NOT_ATTEMPTED")
                 state = task.state if task.state in (TERMINAL_TASK_STATES | {"CANCEL_REQUESTED"}) else "BLOCKED"
@@ -1377,7 +1369,7 @@ class TaskService:
                 "command_id": command.command_id, "dispatch_state": updated.dispatch_state,
                 "sent": observation.sent, "may_have_sent": observation.may_have_sent,
                 "reason_code": observation.reason_code}))
-            if changed.advancement_stopped:
+            if changed.state in TERMINAL_TASK_STATES or changed.advancement_stopped:
                 await self._release_unstarted(tx, changed)
         return
 

@@ -50,10 +50,29 @@ def completed_state(task):
     return "COMPLETED_WITH_SKIPS" if task.skipped_steps else "SUCCEEDED"
 
 
+def next_step_after_pause(task) -> str | None:
+    return next((step.step_id for step in remaining_steps(task) if step.step_id != task.pause_step_id), None)
+
+
+def resolve_pause(task, *, resume=False):
+    """After a definitive result, wait for a choice only if another step exists."""
+    next_id = next_step_after_pause(task)
+    if next_id and not resume:
+        return replace(task, state="PAUSED", reason_code="")
+
+    skipped = task.skipped_steps
+    step = task.pause_step_id
+    if step and step not in task.completed and step not in skipped:
+        skipped += (step,)
+    resolved = replace(task, skipped_steps=skipped, pause_step_id="", pause_command_id="",
+                       pause_result=None, reason_code="")
+    return replace(resolved, state="READY" if next_id else completed_state(resolved))
+
+
 def can_resume_execution(task):
     if (task.state != "PAUSED" or not task.plan or not task.snapshot or task.cancel_requested or task.advancement_stopped
             or task.result_disputed or inflight_commands(task) or not task.pause_result
-            or task.pause_result.get("status") == "PENDING"):
+            or task.pause_result.get("status") == "PENDING" or not next_step_after_pause(task)):
         return False
     if not task.pause_command_id:
         return not task.pause_step_id
@@ -105,19 +124,18 @@ def check_transition(task: Task, command: Command | None, event: RobotEvent, *, 
         pausing = (task.state in EXECUTION_PAUSE_STATES and command.command_id == task.pause_command_id
                    and not task.cancel_requested)
         if outcome == "SUCCEEDED" and not stopped:
-            completed = task.completed + (command.step_id,)
-            state = completed_state(task) if not remaining_steps(replace(task, completed=completed)) else task.state
-            reason = task.reason_code
+            task = replace(task, completed=task.completed + (command.step_id,))
             if pausing:
-                state = "PAUSED"
+                task = resolve_pause(task)
             elif task.cancel_requested or task.state == "CANCEL_REQUESTED":
-                state = "CANCELLED"
-            elif task.state == "BLOCKED" and reason and reason != "RESULT_UNKNOWN":
-                state = "BLOCKED"
-            task = replace(task, completed=completed, state=state, reason_code=reason)
+                task = replace(task, state="CANCELLED")
+            elif not remaining_steps(task) and not (
+                task.state == "BLOCKED" and task.reason_code and task.reason_code != "RESULT_UNKNOWN"
+            ):
+                task = replace(task, state=completed_state(task))
         elif outcome == "FAILED" and not stopped:
             if pausing:
-                task = replace(task, state="PAUSED", reason_code="")
+                task = resolve_pause(task)
             elif task.cancel_requested or task.state == "CANCEL_REQUESTED":
                 task = replace(task, state="CANCELLED", reason_code="")
             else:

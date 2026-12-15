@@ -112,7 +112,9 @@ class TaskControlPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(controls["can_stop_execution"])
 
     async def test_pause_waits_for_receipt_then_allows_resume(self):
-        task = replace(self.task, state="PAUSE_REQUESTED", plan=self.plan, snapshot=self.snapshot,
+        followup = PlanStep("next", "move_to", {"location": "door"}, ("step",), ())
+        plan = replace(self.plan, steps=self.plan.steps + (followup,))
+        task = replace(self.task, state="PAUSE_REQUESTED", plan=plan, snapshot=self.snapshot,
                        pause_step_id="step", pause_command_id="command", pause_result={"status": "SENT"},
                        commands=(self.command,))
         controls = await self.service.interaction(self.user, task)
@@ -120,6 +122,7 @@ class TaskControlPolicyTests(unittest.IsolatedAsyncioTestCase):
         task = replace(task, state="PAUSED", commands=(replace(self.command, outcome="FAILED"),))
         controls = await self.service.interaction(self.user, task)
         self.assertTrue(controls["can_resume_execution"])
+        self.assertEqual(controls["resume_next_step_id"], "next")
         self.assertTrue(controls["can_end_execution"])
         self.assertFalse(controls["can_message"])
 

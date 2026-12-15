@@ -26,7 +26,9 @@ def fact_message(view):
         return "机器人报告任务已完成。" + steps
     if view.state == "COMPLETED_WITH_SKIPS":
         return "本轮执行已结束，包含由用户跳过的步骤。跳过的动作不计为成功。"
-    if view.state in {"PAUSE_REQUESTED", "PAUSED"}:
+    if view.state == "PAUSE_REQUESTED":
+        return "正在等待机器人确认当前动作已结束。"
+    if view.state == "PAUSED":
         return "后续动作已暂停，请在网页查看当前动作的结果，并选择继续或结束本轮任务。"
     if view.state == "BLOCKED":
         return "原任务已停止推进，执行条件或结果需要核对。请在网页查看详情。"

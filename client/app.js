@@ -214,7 +214,7 @@ const board = createHomeBoard({
   taskState,
   actionStatus,
   cancellationMessage,
-  stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage,
+  stopTask, canStop, executionControl, canExecutionAction, executionPauseMessage, resumeLabel,
   approve(task) {
     return submitDecision(task, 'approve', true);
   }
@@ -302,17 +302,22 @@ function canExecutionAction(task, operation) {
     task.interaction?.[operation === 'pause' ? 'can_stop_execution' : 'can_resume_execution']);
 }
 
+function resumeLabel(task) {
+  if (task?.state === 'PAUSE_REQUESTED') return '等待当前动作结束';
+  return task?.state === 'PAUSED' && task.interaction?.resume_next_step_id ? '▶ 继续后续动作' : '';
+}
+
 function executionPauseMessage(task) {
   if (task.state === 'PAUSE_REQUESTED') {
     const delivery = task.pause_result?.status;
     return (delivery === 'NOT_SENT' ? '停止请求未能发送；' : delivery === 'UNKNOWN' ? '停止请求是否送达未确认；' : '') +
-      '后续步骤已暂停，等待当前动作的结束回执。';
+      '正在等待机器人确认当前动作已结束。';
   }
   const next = task.plan_steps?.find(step => step.step_id === task.interaction?.resume_next_step_id);
   const current = task.plan_steps?.find(step => step.step_id === task.pause_step_id);
   const skip = task.interaction?.resume_skips_current && current ? '继续时将跳过：' + current.description + '。' : '';
   const pending = task.pause_result?.status === 'PENDING' ? '正在确认停止请求的发送结果。' : '';
-  return pending + skip + (next ? '等待你继续，下一步：' + next.description : '没有后续步骤，确认后结束本轮。');
+  return pending + skip + (next ? '等待你继续，下一步：' + next.description : '当前动作已结束。');
 }
 
 function taskRobots(view) {
@@ -350,9 +355,9 @@ function taskActions(row) {
     stop.onclick = row.pending ? stopSubmission : stopTask.bind(null, {...row});
     actions.append(stop);
   }
-  if (row.state === 'PAUSED' || row.state === 'PAUSE_REQUESTED') {
-    const resume = node('button', row.interaction?.resume_next_step_id ? '▶ 继续后续动作' :
-      row.state === 'PAUSE_REQUESTED' ? '等待当前动作结束' : '确认结束本轮', 'task-stop');
+  const label = resumeLabel(row);
+  if (label) {
+    const resume = node('button', label, 'task-stop');
     resume.disabled = !canExecutionAction(row, 'resume');
     resume.onclick = () => executionControl(row, 'resume');
     actions.append(resume);
@@ -527,11 +532,10 @@ function updateControls() {
   $('cancel').textContent = executionPending.has(stopKey(task)) ? '正在停止…' :
     task?.interaction?.can_stop_execution ? '■ 停止当前动作' : stopRequest?.busy ? '正在停止…' :
     task?.interaction?.cancel_unstarted_plan_id ? '取消任务' : '■ 停止执行';
-  $('resume-execution').hidden = !executionPaused;
+  const label = resumeLabel(task);
+  $('resume-execution').hidden = !executionPaused || !label;
   $('resume-execution').disabled = !canExecutionAction(task, 'resume');
-  $('resume-execution').textContent = executionPending.has(stopKey(task)) ? '正在处理…' :
-    phase === 'execution_stopping' ? '等待当前动作结束' :
-    task?.interaction?.resume_next_step_id ? '▶ 继续后续动作' : '确认结束本轮';
+  $('resume-execution').textContent = executionPending.has(stopKey(task)) ? '正在处理…' : label;
   $('end-execution').hidden = !task?.interaction?.can_end_execution;
   $('end-execution').disabled = !canStop(task);
   $('refresh-task').hidden = !task && !unconfirmed;
@@ -540,7 +544,12 @@ function updateControls() {
   $('followup-new').hidden = !unconfirmed;
   $('composer-message').textContent = executionPaused ? executionPauseMessage(task) : unconfirmed ? '提交结果未确认' :
     stopRequest?.error || (phase === 'stopping' ? cancellationMessage(task) : normalComposerMessage(task));
-  $('stop-hint').textContent = executionPaused ? '保留原计划，点击继续后才执行后续动作' :
+  const active = task?.interaction?.can_stop_execution && activeCommand(task);
+  const lastAction = phase === 'execution_stopping' ? !task.interaction.resume_next_step_id :
+    active && active.step_id === task.plan_steps?.at(-1)?.step_id;
+  $('stop-hint').textContent = lastAction
+    ? '最后一步收到结束回执后，自动结束本轮并释放机器人' :
+    executionPaused ? '保留原计划，点击继续后才执行后续动作' :
     task?.interaction?.can_stop_execution ? '停止当前动作，保留后续步骤，等待手动继续' :
     unconfirmed ? '只查询原请求，不会重新提交' :
     stopAttempted ? '停止请求已尝试；收到可靠回执才确认动作结束' : '停止后不再执行后续步骤';
@@ -1412,6 +1421,11 @@ async function write(path, payload, audioFile, fromBoard = false) {
   }
 }
 
+function activeCommand(task) {
+  return task.result_summary?.findLast(command =>
+    !['PREPARED', 'NOT_SENT'].includes(command.dispatch_state) && !['SUCCEEDED', 'FAILED'].includes(command.outcome));
+}
+
 // Cancellation has its own per-task request. A slow submit/answer/approval never
 // swallows it, and responses only update the matching task and current identity.
 async function executionControl(task, operation) {
@@ -1420,8 +1434,7 @@ async function executionControl(task, operation) {
   const attemptId = JSON.stringify([actorId, task.turn_id, task.plan_id, task.version, operation]);
   let attempt = executionAttempts.get(attemptId);
   if (!attempt) {
-    const active = (task.result_summary || []).findLast(command =>
-      !['PREPARED', 'NOT_SENT'].includes(command.dispatch_state) && !['SUCCEEDED', 'FAILED'].includes(command.outcome));
+    const active = activeCommand(task);
     attempt = {key: crypto.randomUUID(), body: {expected_version: task.version,
       expected_turn_id: task.turn_id, plan_id: task.plan_id,
       expected_command_id: operation === 'pause' ? active?.command_id || '' : task.pause_command_id || ''}};
@@ -1448,7 +1461,7 @@ async function executionControl(task, operation) {
     observe(view);
     if (epoch === identityEpoch) {
       $('error').textContent = '';
-      $('notice').textContent = operation === 'pause' ? '后续动作已暂停，请查看当前动作的回执。' : '继续请求已受理。';
+      $('notice').textContent = operation === 'pause' ? '已受理停止请求。' : '继续请求已受理。';
       if (page === 'home') board.load();
       loadHistory();
     }

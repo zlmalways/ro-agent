@@ -1,6 +1,6 @@
 """Conversation controls derived from persisted execution facts."""
 from .transitions import (EXECUTION_PAUSE_STATES, TERMINAL_TASK_STATES, can_resume_execution,
-                          inflight_commands, is_abandoned, remaining_steps)
+                          inflight_commands, is_abandoned, next_step_after_pause)
 
 ENDED = TERMINAL_TASK_STATES
 
@@ -41,8 +41,7 @@ def conversation_interaction(task, *, has_allocation=False):
     cancellable = (task is not None and task.state not in ENDED
                    and not task.cancel_requested and not task.cancel_result)
     resumable = task is not None and can_resume_execution(task)
-    following = (tuple(step for step in remaining_steps(task) if step.step_id != task.pause_step_id)
-                 if task is not None and task.state in EXECUTION_PAUSE_STATES else ())
+    next_id = next_step_after_pause(task) if task and task.state in EXECUTION_PAUSE_STATES else None
     return {
         "phase": phase,
         "can_message": phase == "idle",
@@ -52,6 +51,6 @@ def conversation_interaction(task, *, has_allocation=False):
         "can_stop_execution": execution_pause_blocker(task, has_allocation=has_allocation) is None,
         "can_resume_execution": resumable,
         "can_end_execution": bool(task and task.state == "PAUSED" and cancellable),
-        "resume_next_step_id": following[0].step_id if following else None,
+        "resume_next_step_id": next_id,
         "resume_skips_current": bool(resumable and task.pause_step_id and task.pause_step_id not in task.completed),
     }

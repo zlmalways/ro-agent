@@ -109,42 +109,90 @@ async def test_stop_while_submit_reply_and_model_are_both_pending(configuration,
                 await browser.close()
 
 
-async def test_running_stop_waits_for_simulator_receipt(configuration, postgres_store, tmp_path):
+@pytest.mark.parametrize('scenario', ['last', 'middle', 'success', 'delayed'])
+async def test_running_stop_waits_for_simulator_receipt(configuration, postgres_store, tmp_path, scenario):
     simulator = Simulator('test-robot', '模拟地图', ['研发桌一'], [], 60)
-    async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
+    two_steps = scenario in {'last', 'middle'}
+    async with platform(configuration, postgres_store, tmp_path, execute=True, two_steps=two_steps) as (app, base, web, prompts):
         async with robot_link(app, base) as ws, async_playwright() as pw:
             browser = await pw.chromium.launch(channel='msedge')
             try:
-                page = await browser.new_page(viewport={'width':1440,'height':1000})
-                await page.goto(base.replace('ws:', 'http:'))
-                await login(page, 'web')
+                page = await browser.new_page(viewport={'width': 1440, 'height': 1000})
+                await page.goto(base.replace('ws:', 'http:') + '/#settings')
+                await page.locator('#credential').fill('web')
+                await page.locator('#settings-form button').click()
+                await expect(page.locator('#connection-status')).to_contain_text('已连接')
                 await page.locator('#sidebar-new').click()
-                await page.get_by_label('任务指令').fill('请去研发桌一')
+                await page.locator('#goal').fill('分两步去研发桌一' if two_steps else '请去研发桌一')
                 await page.locator('#send').click()
-                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                running = simulator.handle(command, asyncio.get_running_loop().time())
-                assert running['state'] == 'running'
-                await ws.send(json.dumps(running))
-                await expect(page.locator('#results')).to_contain_text('机器人正在执行')
-                await page.screenshot(path=str(tmp_path/'running.png'), full_page=True)
+
+                async def receive_action(number):
+                    frame = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                    assert frame['type'] == 'command'
+                    running = simulator.handle(frame, asyncio.get_running_loop().time())
+                    assert running['state'] == 'running'
+                    await ws.send(json.dumps(running))
+                    results = page.locator('#results .result')
+                    await expect(results).to_have_count(number)
+                    await expect(results.last).to_contain_text('机器人正在执行')
+                    return frame
+
+                command = await receive_action(1)
+                if scenario == 'last':
+                    await ws.send(json.dumps(simulator.finish('succeeded', 'first step complete')))
+                    command = await receive_action(2)
+                if scenario == 'success':
+                    # The robot finished before the stop arrived. Its receipt is still in transit.
+                    simulator.finish('succeeded', 'already complete')
+                hint = '等待手动继续' if scenario == 'middle' else '自动结束本轮'
+                await expect(page.locator('#stop-hint')).to_contain_text(hint)
                 identifier = await page.locator('#task-id').text_content()
                 await page.locator('#cancel').click()
                 cancel = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                assert cancel == {'type':'cancel','cmd_id':command['cmd_id']}
-                await expect(page.locator('#status')).to_have_text('正在停止，等待机器人确认')
-                assert (await web.get('/api/robot-agent/tasks/'+identifier)).json()['state'] == 'CANCEL_REQUESTED'
-                await page.screenshot(path=str(tmp_path/'waiting-for-real-protocol-receipt.png'), full_page=True)
-                # The simulator implements cancellation; this harness deliberately delays
-                # delivering its terminal receipt so the waiting state is observable.
+                assert cancel == {'type': 'cancel', 'cmd_id': command['cmd_id']}
                 receipt = simulator.handle(cancel, asyncio.get_running_loop().time())
-                assert receipt['state'] == 'failed' and simulator.active is None
+                assert receipt['state'] == ('succeeded' if scenario == 'success' else 'failed')
+                await expect(page.locator('#status')).to_have_text('正在停止当前动作')
+                if scenario == 'delayed':
+                    # Keep the final receipt back across several scheduler cycles.
+                    with pytest.raises(asyncio.TimeoutError):
+                        await asyncio.wait_for(ws.recv(), 1)
+                    await expect(page.locator('#resume-execution')).to_have_text('等待当前动作结束')
+                    await expect(page.locator('#resume-execution')).to_be_disabled()
+                    await expect(page.locator('#end-execution')).to_be_hidden()
+                    await expect(page.locator('#goal')).to_be_disabled()
+                    await page.screenshot(path=tmp_path/'TEST-waiting.png')
+                waiting = (await web.get('/api/robot-agent/tasks/' + identifier)).json()
+                assert waiting['state'] == 'PAUSE_REQUESTED'
+                assert waiting['allocation_robot_binding_id'] == 'test-binding'
+                assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == waiting['turn_id']
                 await ws.send(json.dumps(receipt))
-                await expect(page.locator('#status')).to_have_text('已停止')
-                await expect(page.locator('#results')).to_contain_text('机器人报告失败')
-                final = await wait_for_task(web, identifier, states={'CANCELLED'})
-                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_commands') == 1
-                await page.screenshot(path=str(tmp_path/'stopped-with-receipt.png'), full_page=True)
-                (tmp_path/'evidence.json').write_text(json.dumps({'model_requests':prompts,'command':command,
-                    'running':running,'cancel':cancel,'receipt':receipt,'final':final},ensure_ascii=False,indent=2),encoding='utf-8')
+
+                if scenario == 'middle':
+                    paused = await wait_for_task(web, identifier, states={'PAUSED'})
+                    assert paused['allocation_robot_binding_id'] == 'test-binding'
+                    await expect(page.locator('#resume-execution')).to_be_enabled()
+                    await expect(page.locator('#end-execution')).to_be_enabled()
+                    await page.locator('#resume-execution').click()
+                    await receive_action(2)
+                    await ws.send(json.dumps(simulator.finish('succeeded', 'second step complete')))
+
+                succeeded = scenario == 'success'
+                await expect(page.locator('#status')).to_have_text('已完成' if succeeded else '执行结束，包含跳过步骤')
+                await expect(page.locator('#goal')).to_be_enabled()
+                for selector in ('#resume-execution', '#end-execution', '#cancel'):
+                    await expect(page.locator(selector)).to_be_hidden()
+                final = await wait_for_task(web, identifier, states={'SUCCEEDED' if succeeded else 'COMPLETED_WITH_SKIPS'})
+                assert final['skipped_steps'] == ([] if succeeded else ['s2' if scenario == 'last' else 's1'])
+                assert final['allocation_robot_binding_id'] is None
+                assert not await postgres_store.pool.fetchval('SELECT count(*) FROM ra_execution_guard')
+                results = final['result_summary']
+                assert [row['step_id'] for row in results] == (['s1', 's2'] if two_steps else ['s1'])
+                for row in results:
+                    assert row['outcome'] == ('FAILED' if row['step_id'] in final['skipped_steps'] else 'SUCCEEDED')
+                await page.screenshot(path=tmp_path/'TEST-finished.png')
+                (tmp_path/'TEST-evidence.json').write_text(json.dumps({
+                    'model_requests': prompts, 'command': command, 'cancel': cancel, 'receipt': receipt,
+                    'waiting': waiting, 'final': final}, ensure_ascii=False, indent=2), encoding='utf-8')
             finally:
                 await browser.close()
