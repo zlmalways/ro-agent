@@ -1,9 +1,13 @@
 """Allocate the sole available robot; execution checks still belong to Preflight."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from robot_agent.domain.models import ContextSnapshot, Task
+
+
+BUSY_REPORT_WAIT = timedelta(seconds=20)
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ def available_choice(task, candidates, allocations):
     considered = [s for s in candidates if not target or s.robot_binding_id == target]
     if not considered:
         return None, "NO_ONLINE_ROBOT", False
-    available, unknown, occupied = [], False, False
+    available, busy_reported, occupied = [], False, False
     for snapshot in considered:
         holder = allocations.get(snapshot.robot_binding_id)
         if holder and holder != own:
@@ -45,14 +49,20 @@ def available_choice(task, candidates, allocations):
         busy = snapshot.readiness.get("busy")
         if busy is False:
             available.append(snapshot)
-        elif busy is not True:
-            unknown = True
+        elif busy is True:
+            busy_reported = True
     if available:
         choice = select_single_candidate(available)
         return choice.snapshot, choice.reason_code, False
-    if unknown:
-        return None, "ROBOT_STATE_UNKNOWN", False
-    return None, "EXECUTION_CAPACITY_BUSY" if occupied else "ROBOT_BUSY", True
+    if occupied:
+        return None, "EXECUTION_CAPACITY_BUSY", True
+    if busy_reported:
+        return None, "ROBOT_BUSY", True
+
+    # Only a continuous interval with no usable busy/idle report counts.
+    expired = (task.state == "QUEUED" and task.reason_code == "ROBOT_STATE_UNKNOWN"
+               and task.queued_at is not None and datetime.now(timezone.utc) - task.queued_at >= BUSY_REPORT_WAIT)
+    return None, "ROBOT_STATE_UNKNOWN", not expired
 
 
 async def schedule(task: Task, candidates: Sequence[ContextSnapshot], tx) -> AllocationResult:

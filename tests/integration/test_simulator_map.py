@@ -42,6 +42,7 @@ async def test_map_load_result_is_saved_and_changed_map_cannot_run_old_plan(flee
 @pytest.mark.parametrize('age,allowed',[(9.999,True),(10.001,False)])
 async def test_ten_second_validity_boundary_uses_actual_report_timestamp(fleet,monkeypatch,age,allowed):
     service,_,resources,_,frames,_=await ready(fleet)
+    service.policy.result = 'require_confirmation'
     snapshot=await resources.snapshot(USER,'test-binding')
     instant=datetime.fromisoformat(snapshot.readiness_evidence['map']['received_at'])+timedelta(seconds=age)
     class AtBoundary(datetime):
@@ -52,7 +53,7 @@ async def test_ten_second_validity_boundary_uses_actual_report_timestamp(fleet,m
     current=await resources.snapshot(USER,'test-binding')
     assert bool(current.waypoints)==allowed
     view=await submit_and_plan(service,USER,INPUT,'boundary')
-    assert view.state==('READY' if allowed else 'BLOCKED')
+    assert view.state == ('WAITING_APPROVAL' if allowed else 'QUEUED')
     if not allowed:
-        assert view.reason_code=='ROBOT_STATE_UNKNOWN'
+        assert view.reason_code == 'ROBOT_STATE_UNKNOWN' and not view.error and not view.plan_id
     assert not frames['A']

@@ -10,7 +10,7 @@ from websockets.asyncio.client import ClientConnection
 from tests.acceptance.test_scheduling import platform
 from tests.acceptance.test_restart_abandonment import task_until
 from tests.e2e.test_dashboard import login, submit
-from tests.manual.mock_robot_ws import Simulator, command_session
+from tests.manual.mock_robot_ws import Simulator, command_session, connection, ready
 
 pytestmark = pytest.mark.integration
 PLACE = '冰箱旁（模拟）'
@@ -198,51 +198,53 @@ async def test_failure_and_cancel_end_without_false_success(configuration, postg
             await save_flow(tmp_path/(fault+'.json'), postgres_store, robot, prompts, final)
 
 
-async def test_initial_and_expired_status_block_and_fresh_status_requires_new_submission(configuration, postgres_store, tmp_path, monkeypatch):
-    configuration['limits']['freshness_seconds'] = 10
+async def test_missing_and_expired_reports_wait_until_recovery_or_timeout(configuration, postgres_store, tmp_path):
+    configuration['limits']['freshness_seconds'] = 2
     robot = TraceRobot()
-    late, release = asyncio.Event(), asyncio.Event()
-    original = ClientConnection.send
-    seen = 0
-    async def delay_second_report(ws, message, *args, **kwargs):
-        nonlocal seen
-        frame=json.loads(message)
-        if frame.get('type')=='readiness':
-            seen += 1
-            if seen == 2:
-                late.set()
-                await release.wait()
-        return await original(ws, message, *args, **kwargs)
-    monkeypatch.setattr(ClientConnection, 'send', delay_second_report)
     async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
-        async with simulated(base, robot):
-            async with asyncio.timeout(4):
-                while not app.state.service.robot.connected_robots('test-customer'):
-                    await asyncio.sleep(0.01)
+        async with connection(base + '/api/voice/robot/ws', 'device', robot.robot_id) as ws:
+            await ready(ws, robot.robot_id)
+            await ws.send(json.dumps(robot.hello()))
+            await ready(ws, robot.robot_id, command=True)
+
+            async def report_and_finish(identifier):
+                await ws.send(json.dumps(robot.readiness()))
+                command = json.loads(await asyncio.wait_for(ws.recv(), 6))
+                running = robot.handle(command, asyncio.get_running_loop().time())
+                assert running['state'] == 'running'
+                await ws.send(json.dumps(running))
+                await ws.send(json.dumps(robot.finish('succeeded', 'simulated action complete')))
+                return await task_until(web, identifier, lambda task: task['state'] == 'SUCCEEDED')
+
             early_id = await request_task(web, key='before-report')
-            early = await task_until(web, early_id, lambda task:task['state']=='BLOCKED')
-            assert early['reason_code']=='ROBOT_STATE_UNKNOWN' and not prompts
-            await reported(app)
-            try:
-                await asyncio.wait_for(late.wait(), 14)
-                await asyncio.sleep(0.15)
-                stale_id = await request_task(web, key='expired')
-                stale = await task_until(web, stale_id, lambda task:task['state']=='BLOCKED')
-                assert stale['reason_code']=='ROBOT_STATE_UNKNOWN' and not robot.commands and not prompts
-                release.set()
-                context=await app.state.identity.resolve_web('web')
-                async with asyncio.timeout(4):
-                    while not (await app.state.resources.snapshot(context,'test-binding')).waypoints:
-                        await asyncio.sleep(0.02)
-                await asyncio.sleep(0.25)
-                assert (await web.get('/api/robot-agent/tasks/'+stale_id)).json()['state']=='BLOCKED'
-                # Existing admission semantics: retry deliberately as a NEW request;
-                # replaying an old idempotency key is only a lookup for this reason.
-                replay = await web.post('/api/robot-agent/tasks', json={'text':'移动到'+PLACE}, headers={'Idempotency-Key':'expired'})
-                assert replay.json()['task_id']==stale_id and replay.json()['state']=='BLOCKED'
-                new_id=await request_task(web,key='explicit-new-request')
-                final=await task_until(web,new_id,lambda task:task['state']=='SUCCEEDED')
-                assert len(prompts)==1 and robot.executions==1
-                await save_flow(tmp_path/'freshness.json',postgres_store,robot,prompts,final,initial=early,expired=stale)
-            finally:
-                release.set()
+            early = await task_until(web, early_id, lambda task: task['state'] == 'QUEUED')
+            assert early['reason_code'] == 'ROBOT_STATE_UNKNOWN' and not early['error']
+            assert not prompts and not robot.commands
+            await report_and_finish(early_id)
+
+            context = await app.state.identity.resolve_web('web')
+            async with asyncio.timeout(5):
+                while 'busy' in (await app.state.resources.snapshot(context, 'test-binding')).readiness:
+                    await asyncio.sleep(0.05)
+            stale_id = await request_task(web, key='expired')
+            stale = await task_until(web, stale_id, lambda task: task['state'] == 'QUEUED')
+            assert stale['reason_code'] == 'ROBOT_STATE_UNKNOWN' and not stale['error']
+            async with asyncio.timeout(25):
+                while True:
+                    current = (await web.get('/api/robot-agent/tasks/' + stale_id)).json()
+                    if current['state'] != 'QUEUED':
+                        break
+                    assert current['version'] == stale['version']
+                    await asyncio.sleep(0.25)
+            assert current['state'] == 'BLOCKED' and current['error']['code'] == 'ROBOT_STATE_UNKNOWN'
+            assert current['advancement_stopped'] and not current['result_summary']
+            assert len(prompts) == robot.executions == 1
+
+            # Once timed out, later reports can only serve new work.
+            new_id = await request_task(web, key='explicit-new-request')
+            final = await report_and_finish(new_id)
+            replay = await web.post('/api/robot-agent/tasks', json={'text': '移动到' + PLACE},
+                                    headers={'Idempotency-Key': 'expired'})
+            assert replay.json()['task_id'] == stale_id and replay.json()['state'] == 'BLOCKED'
+            assert len(prompts) == robot.executions == 2
+            await save_flow(tmp_path/'freshness.json', postgres_store, robot, prompts, final, initial=early, expired=current)

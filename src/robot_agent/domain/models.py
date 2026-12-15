@@ -306,6 +306,8 @@ class Task:
     # Snapshot recorded by startup recovery, independent of later robot receipts.
     restart_step_outcomes: Mapping[str, str] = field(default_factory=dict)
     requested_robot_binding_id: str | None = None
+    # Start of the current queue reason, independent of submission order.
+    queued_at: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 """Selection chooses a snapshot. The first command takes the execution slot."""
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,7 +19,7 @@ async def data():
     return task, snapshot, tx
 
 
-@pytest.mark.parametrize('busy,reason,status', [(True, 'ROBOT_BUSY', 'waiting'), (None, 'ROBOT_STATE_UNKNOWN', 'blocked')])
+@pytest.mark.parametrize('busy,reason,status', [(True, 'ROBOT_BUSY', 'waiting'), (None, 'ROBOT_STATE_UNKNOWN', 'waiting')])
 async def test_busy_or_unknown_does_not_acquire(data, busy, reason, status):
     task, snapshot, tx = data
     result = await schedule(task, [replace(snapshot, readiness={'busy':busy})], tx)
@@ -51,7 +52,9 @@ async def test_foreign_customer_or_changed_connection_cannot_reuse_allocation(da
 @pytest.mark.parametrize('states,reason,status,chosen', [
     ([], 'NO_ONLINE_ROBOT', 'blocked', None),
     ([True, True], 'ROBOT_BUSY', 'waiting', None),
-    ([True, None], 'ROBOT_STATE_UNKNOWN', 'blocked', None),
+    ([True, None], 'ROBOT_BUSY', 'waiting', None),
+    ([None, True], 'ROBOT_BUSY', 'waiting', None),
+    ([None, None], 'ROBOT_STATE_UNKNOWN', 'waiting', None),
     ([None, False], '', 'assigned', 'b-1'),
     ([True, False], '', 'assigned', 'b-1'),
     ([False, False], 'MULTI_ROBOT_SCHEDULING_NOT_IMPLEMENTED', 'blocked', None),
@@ -64,6 +67,32 @@ async def test_filters_busy_and_unknown_before_counting_any_size_fleet(data, sta
     result = await schedule(task, candidates, tx)
     assert (result.status, result.reason_code) == (status, reason)
     assert (result.snapshot.robot_binding_id if result.snapshot else None) == chosen
+
+
+async def test_occupied_robot_keeps_the_queue_when_another_connects_without_a_report(data):
+    task, a, tx = data
+    b = replace(a, robot_binding_id='b', readiness={})
+    tx.allocations.return_value = {a.robot_binding_id: RobotAllocation(task.customer_id, 'holder', a.robot_binding_id, a)}
+    for candidates in ([a, b], [b, a]):
+        decision = await schedule(task, candidates, tx)
+        assert (decision.status, decision.reason_code) == ('waiting', 'EXECUTION_CAPACITY_BUSY')
+
+
+async def test_only_continuous_unknown_time_can_end_the_wait(data):
+    task, a, tx = data
+    unknown = replace(a, readiness={})
+    now = datetime.now(timezone.utc)
+    queued = replace(task, state='QUEUED', reason_code='ROBOT_STATE_UNKNOWN', queued_at=now - timedelta(seconds=19))
+    assert (await schedule(queued, [unknown], tx)).status == 'waiting'
+    expired = replace(queued, queued_at=now - timedelta(seconds=20))
+    result = await schedule(expired, [unknown], tx)
+    assert (result.status, result.reason_code) == ('blocked', 'ROBOT_STATE_UNKNOWN')
+    assert (await schedule(expired, [a], tx)).status == 'assigned'
+    busy = replace(a, robot_binding_id='b', readiness={'busy': True})
+    assert (await schedule(expired, [unknown, busy], tx)).reason_code == 'ROBOT_BUSY'
+    for reason in ('ROBOT_BUSY', 'EXECUTION_CAPACITY_BUSY'):
+        earlier_wait = replace(expired, reason_code=reason)
+        assert (await schedule(earlier_wait, [unknown], tx)).status == 'waiting'
 
 
 async def test_fixed_plan_keeps_its_target_when_other_robots_are_free(data):

@@ -530,23 +530,20 @@ class TaskService:
                 result = AllocationResult("assigned", verified[0])
             else:
                 result = AllocationResult("blocked", reason_code="NO_ONLINE_ROBOT")
-            if result.status == "assigned":
-                state = "PLANNING"
-            else:
-                state = "QUEUED" if result.status == "waiting" else "BLOCKED"
-            reason = result.reason_code
-            changed = task
-            if state != task.state or reason != task.reason_code or task.resume_phase:
-                changed = replace(task, state=state, reason_code=reason, resume_phase="", version=task.version + 1)
-                if state == "PLANNING":
-                    changed = replace(changed, planning_robot_id=result.snapshot.robot_binding_id,
-                                      planning_generation=result.snapshot.generation)
-                await self._persist(tx, ChangeSet(changed))
-                await tx.append_event(task_id, TaskEvent("scheduled", {"state": state, "reason_code": reason}))
-            if result.status == "blocked":
+            if result.status == "waiting":
+                await self._queue_for_robot(tx, task, result.reason_code)
+                return None
+            state = "PLANNING" if result.status == "assigned" else "BLOCKED"
+            changed = replace(task, state=state, reason_code=result.reason_code, resume_phase="",
+                              queued_at=None, version=task.version + 1)
+            if state == "PLANNING":
+                changed = replace(changed, planning_robot_id=result.snapshot.robot_binding_id,
+                                  planning_generation=result.snapshot.generation)
+            await self._persist(tx, ChangeSet(changed))
+            await tx.append_event(task_id, TaskEvent("scheduled", {"state": state, "reason_code": result.reason_code}))
+            if state == "BLOCKED":
                 await self._release_unstarted(tx, changed)
-        if result.status != "assigned":
-            return None
+                return None
         key = (changed.customer_id, changed.task_id)
         work = PlanningWork(changed, result.snapshot)
         work.job = asyncio.create_task(self._run_planning(work), name="plan:" + changed.task_id)
@@ -1021,9 +1018,10 @@ class TaskService:
             return candidates
 
     async def _queue_for_robot(self, tx, task, reason):
-        if task.state == "QUEUED" and task.reason_code == reason:
+        if task.state == "QUEUED" and task.reason_code == reason and task.queued_at is not None:
             return
-        waiting = replace(task, state="QUEUED", reason_code=reason, resume_phase="", version=task.version + 1)
+        waiting = replace(task, state="QUEUED", reason_code=reason, resume_phase="",
+                          queued_at=datetime.now(timezone.utc), version=task.version + 1)
         await self._persist(tx, ChangeSet(waiting))
         await tx.append_event(task.task_id, TaskEvent("scheduled", {"state": waiting.state, "reason_code": reason}))
 

@@ -557,8 +557,8 @@ class TaskTransaction:
         await self.create_conversation(task.customer_id, conversation_id, task.actor_kind, task.actor_id)
         await self.connection.execute("""INSERT INTO ra_tasks
             (customer_id,task_id,conversation_id,turn_seq,actor_kind,actor_id,goal_text,state,reason_code,version,unit_id,
-             error,advancement_stopped,cancel_result,pause_step_id,pause_command_id,pause_result,skipped_steps,requested_robot_binding_id)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18,$19)""",
+             error,advancement_stopped,cancel_result,pause_step_id,pause_command_id,pause_result,skipped_steps,requested_robot_binding_id,queued_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18,$19,$20)""",
                                       task.customer_id, task.task_id,
                                       conversation_id, turn_seq, task.actor_kind,
                                       task.actor_id, task.goal_text, task.state, task.reason_code, task.version, task.unit_id,
@@ -566,7 +566,7 @@ class TaskTransaction:
                                       _json(task.cancel_result) if task.cancel_result else None,
                                       task.pause_step_id, task.pause_command_id,
                                       _json(task.pause_result) if task.pause_result is not None else None,
-                                      list(task.skipped_steps), task.requested_robot_binding_id)
+                                      list(task.skipped_steps), task.requested_robot_binding_id, task.queued_at)
         self.loaded_versions[task.task_id] = task.version
         self.task_changes.add((task.customer_id, task.task_id))
 
@@ -629,7 +629,7 @@ class TaskTransaction:
                     pause_result=json.loads(row["pause_result"]) if row["pause_result"] is not None else None,
                     skipped_steps=tuple(row["skipped_steps"]), planning_robot_id=row["planning_robot_id"],
                     planning_generation=row["planning_generation"], restart_step_outcomes=restart_outcomes,
-                    requested_robot_binding_id=row["requested_robot_binding_id"])
+                    requested_robot_binding_id=row["requested_robot_binding_id"], queued_at=row["queued_at"])
 
     @staticmethod
     def _task_error(row):
@@ -667,7 +667,7 @@ class TaskTransaction:
                 clarification_id=$10,answers=$11,error=$15::jsonb,
                 advancement_stopped=advancement_stopped OR $16,cancel_result=$17::jsonb,
                 pause_step_id=$18,pause_command_id=$19,pause_result=$20::jsonb,skipped_steps=$21,
-                planning_robot_id=$22,planning_generation=$23
+                planning_robot_id=$22,planning_generation=$23,queued_at=$24
                 WHERE customer_id=$12 AND task_id=$13 AND version=$14
                 AND (NOT advancement_stopped OR $16)""", task.state, task.reason_code,
                 task.plan.plan_id if task.plan else None, list(task.completed), task.clarification, task.result_disputed,
@@ -676,7 +676,7 @@ class TaskTransaction:
                 task.advancement_stopped, _json(task.cancel_result) if task.cancel_result else None,
                 task.pause_step_id, task.pause_command_id,
                 _json(task.pause_result) if task.pause_result is not None else None, list(task.skipped_steps),
-                task.planning_robot_id, task.planning_generation)
+                task.planning_robot_id, task.planning_generation, task.queued_at if task.state == "QUEUED" else None)
             if status != "UPDATE 1":
                 raise ConflictError("task version changed")
             if task.plan:
