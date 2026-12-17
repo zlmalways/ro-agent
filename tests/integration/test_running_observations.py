@@ -24,6 +24,51 @@ async def start(fleet, receipt='running'):
     return task, command
 
 
+@pytest.mark.parametrize("detail,code", [
+    ("T1 执行异常：Loop gap exceeds 100 ms", 5),
+    ("T1 执行异常：Exclusive lease not verified", 5),
+    ("VLA 控制权交接失败:本机导航交接接口未就绪", "DEVICE_BUSY"),
+    ("新错误 <axis>\n  motor=3 & gap=122ms", 0),
+    ("控制循环异常\ntoken=expired，未收到反馈", "E_TIMEOUT"),
+    ("", 0),
+    ("   ", None),
+    (None, None),
+])
+async def test_failure_preserves_robot_message(fleet, postgres_store, detail, code):
+    service, robot, _, _, sessions, frames, _ = fleet
+    task, first = await start(fleet)
+    await robot.handle(sessions["A"], dict(type="cmd_status", cmd_id=first["cmd_id"], state="succeeded"))
+    await service._dispatch_pending(wait_for_send=True)
+    second = frames["A"][1]["cmd_id"]
+    receipt = dict(type="cmd_status", cmd_id=second, state="failed")
+    if detail is not None:
+        receipt.update(detail=detail, error_code=code)
+    await robot.handle(sessions["A"], receipt)
+    original = await service.get(USER, task.task_id)
+    error = original.error
+    assert error["code"] == "ACTION_FAILED" and error["command_id"] == second
+    assert error["robot_id"] == "test-robot" and error["skill_id"] == "test-pick"
+    assert error["action_description"] == "调用技能：拿水 A"
+    assert error["elapsed_ms"] >= 0
+    assert original.allocation_robot_binding_id is None
+    if detail and detail.strip():
+        assert error["message"] == detail
+        assert all(detail not in msg["content"] for msg in original.messages)
+        assert any("「调用技能：拿水 A」执行失败。" in msg["content"] for msg in original.messages)
+    else:
+        assert error["message"] == "机器人报告本条动作执行失败。"
+    assert error.get("robot_error_code") == code
+    stored = json.loads(await postgres_store.pool.fetchval(
+        "SELECT error FROM ra_tasks WHERE task_id=$1", task.turn_id))
+    assert stored == {key: value for key, value in error.items() if key != "execution_status"}
+    raw = json.loads(await postgres_store.pool.fetchval(
+        "SELECT payload FROM ra_robot_events WHERE cmd_id=$1 AND payload->>'state'='failed'", second))
+    assert raw.get("detail") == detail and raw.get("error_code") == code
+    await robot.handle(sessions["A"], dict(receipt, detail="duplicate", error_code=99))
+    await robot.unregister(sessions["A"])
+    assert (await service.get(USER, task.task_id)).error == error
+
+
 async def test_busy_reports_match_live_execution_without_task_or_command_queries(fleet, postgres_store):
     service, robot, _, _, sessions, frames, _ = fleet
     task, first = await start(fleet)

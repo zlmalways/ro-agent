@@ -7,8 +7,7 @@ from uuid import uuid4
 from robot_agent.domain.models import ReadinessBlocked
 
 
-# Only these authored messages cross the API boundary. Provider/robot exception
-# text stays in its source exception or recorded robot evidence, never in a view.
+# Platform messages and fallback text for robot failures without a detail.
 MESSAGES = {
     "NO_ONLINE_ROBOT": "当前没有可用的在线机器人。",
     "MULTI_ROBOT_SCHEDULING_NOT_IMPLEMENTED": "有多台空闲机器人，当前不能自动选择。",
@@ -145,6 +144,22 @@ def stop_task(task, reason=None, *, source="", phase="", command=None, state=Non
                                     command=command, fallback=fallback)
     return replace(task, state=state or task.state, error=error, advancement_stopped=True,
                    reason_code=task.reason_code or error["code"], resume_phase="")
+
+
+def action_failure_details(command, event):
+    """Preserve the SDK's error code and diagnostic text on the failed action."""
+    fields = {}
+    code = event.details.get("error_code")
+    if type(code) is int or (isinstance(code, str) and code.strip()):
+        fields["robot_error_code"] = code
+    detail = event.details.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        fields["message"] = detail
+    if command.sent_at is not None and event.received_at >= command.sent_at:
+        fields["elapsed_ms"] = round((event.received_at - command.sent_at).total_seconds() * 1000)
+    if command.wire_skill == "vla_skill":
+        fields["skill_id"] = command.wire_args.get("skill_id")
+    return fields
 
 
 def execution_status(task):

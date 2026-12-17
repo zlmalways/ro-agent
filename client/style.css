@@ -695,12 +695,12 @@ body.chat-open main > header, body.chat-open main > section:not(#conversation) {
 .error-panel { margin-top: 16px; }
 .task-error-card { border: 1px solid var(--line); border-radius: 12px; padding: 20px; background: var(--paper); min-width: 0; overflow-wrap: anywhere; }
 .task-error-card h3 { margin: 0 0 8px; font-size: 17px; }
-.task-error-card .error-message { margin: 0; color: var(--ink); }
-.error-facts { margin: 18px 0; padding: 12px 14px; border-radius: 8px; background: #f6f7fb; grid-template-columns: 72px minmax(0, 1fr); gap: 8px 12px; }
+.task-error-card .error-message { margin: 0; color: var(--ink); white-space: pre-wrap; }
+.error-facts { margin: 18px 0; padding: 12px 14px; border-radius: 8px; background: #f6f7fb; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 12px; }
 .error-facts dd { color: var(--ink); }
 .error-details { border-top: 1px solid var(--line); padding-top: 12px; }
 .error-details summary { width: fit-content; color: var(--brand); cursor: pointer; min-height: 32px; }
-.error-records { margin: 10px 0 0; font-size: 13px; grid-template-columns: 72px minmax(0, 1fr); gap: 8px 12px; }
+.error-records { margin: 10px 0 0; font-size: 13px; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 12px; }
 .error-records dd { font-family: ui-monospace, Consolas, monospace; }
 .task-error-card .error-footnote { margin: 14px 0 0; color: var(--muted); font-size: 12px; }
 .error-badge { background: #fff0f0; color: #a02d31; }

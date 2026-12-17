@@ -12,7 +12,7 @@ from robot_agent.domain.models import (
     CandidatePlan, CandidateStep, ChangeSet, ConflictError, ContextSnapshot, Decision, DependencyUnavailable, ModelOutputError, NotFoundError, Plan, PlanError,
     PlanningRepair, PreflightBlocked, ReadinessBlocked, SendObservation, Task, TaskEvent, TaskView, TrustedContext,
 )
-from robot_agent.domain.errors import error_code, make_error, public_error, stop_task
+from robot_agent.domain.errors import action_failure_details, error_code, make_error, public_error, stop_task
 from robot_agent.domain.conversation import conversation_interaction, execution_pause_blocker
 from robot_agent.domain.validation import validate_plan
 
@@ -228,8 +228,11 @@ class TaskService:
         if task.error and not assistant_message:
             error = public_error(task)
             suffix = ("已发动作的执行结果仍待确认。" if error["execution_status"] in {"UNKNOWN", "CONFLICT"}
-                      else "本轮后续执行已结束，可以继续在这个会话中输入。")
-            await record("error:" + error["error_id"], error["message"] + suffix)
+                      else "本轮后续执行已结束。")
+            # Device diagnostics belong on the error card. Chat history feeds the next model call.
+            action = error.get("action_description")
+            message = f"「{action}」执行失败。" if action else error["message"]
+            await record("error:" + error["error_id"], message + suffix)
         if (change.event and change.command and not change.command.evidence_conflict
                 and change.command.outcome in {"SUCCEEDED", "FAILED"}):
             command = change.command
@@ -1421,7 +1424,14 @@ class TaskService:
                 return
             confirmed = replace(confirmed, finished_at=confirmed.finished_at or event.received_at)
             commands = tuple(confirmed if item.command_id == event.cmd_id else item for item in change.task.commands)
-            change = replace(change, task=replace(change.task, commands=commands), command=confirmed)
+            error = change.task.error
+            if not task.error and error and error["code"] == "ACTION_FAILED":
+                # Use the original send timestamp, before any fallback to receipt time.
+                labels = task.snapshot.capability_labels if task.snapshot else {}
+                error = {**error, **action_failure_details(change.command, event),
+                         "robot_id": binding.get("wire_robot_id") or event.robot_binding_id,
+                         "action_description": step_description(confirmed.wire_skill, confirmed.wire_args, labels)}
+            change = replace(change, task=replace(change.task, commands=commands, error=error), command=confirmed)
             await self._persist(tx, change)
             await tx.append_event(task.task_id, TaskEvent("robot_feedback", {"command_id": event.cmd_id,
                                                                           "state": change.task.state}))

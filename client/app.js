@@ -998,11 +998,18 @@ function errorCard(view) {
     input:'任务输入', storage:'任务记录'};
   const phases = {scheduling:'安排机器人', planning:'生成计划', admission:'计划受理检查', approval:'批准检查', dispatch:'下发前检查',
     write:'发送指令', feedback:'接收执行回执', timeout:'等待结果', cancel:'请求停止', recovery:'恢复检查', runtime:'平台运行', persistence:'保存任务记录'};
-  card.append(node('h3', '任务发生错误'), node('p', '当时的错误：' + (error.message || '记录未提供具体错误原因。'), 'error-message'));
+  const reason = error.robot_detail || error.message || '记录未提供具体错误原因。';
+  card.append(node('h3', '任务发生错误'), node('p', reason, 'error-message'));
   const facts = node('dl', '', 'error-facts');
   facts.append(node('dt', '出错来源'), node('dd', sources[String(error.source).toLowerCase()] || '记录未提供可识别来源'),
     node('dt', '当前执行情况'), node('dd', errorExecution(error)));
   if (error.phase) facts.append(node('dt', '发生环节'), node('dd', phases[String(error.phase).toLowerCase()] || '记录未提供可识别环节'));
+  if (error.robot_id) facts.append(node('dt', '执行机器人'), node('dd', error.robot_id));
+  if (error.action_description) facts.append(node('dt', '失败动作'), node('dd', error.action_description));
+  if (Number.isFinite(error.elapsed_ms)) {
+    const elapsed = error.elapsed_ms < 1000 ? error.elapsed_ms + ' 毫秒' : (error.elapsed_ms / 1000).toFixed(2) + ' 秒';
+    facts.append(node('dt', '下发至回执'), node('dd', elapsed));
+  }
   const details = document.createElement('details');
   const identity = view.task_id + ':' + (error.error_id || error.code || 'legacy');
   details.className = 'error-details';
@@ -1012,6 +1019,8 @@ function errorCard(view) {
   const records = node('dl', '', 'error-records');
   const fields = [['错误编号', error.error_id], ['错误代码', error.code], ['发生时间', error.occurred_at ? new Date(error.occurred_at).toLocaleString() : null],
     ['任务编号', view.task_id], ['发生步骤', error.step_id], ['动作指令', error.command_id]];
+  if (error.skill_id) fields.push(['技能编号', error.skill_id]);
+  if (error.robot_error_code != null) fields.push(['机器人错误码', String(error.robot_error_code)]);
   for (const [label, value] of fields) records.append(node('dt', label), node('dd', value || '未提供'));
   details.append(records);
   card.append(facts, details, node('p', '后续执行已结束 · 错误记录已保留', 'error-footnote'));
@@ -1107,7 +1116,10 @@ function renderMessages(view) {
     if (message.role === 'assistant') {
       const item = node('div', '', 'conversation-message assistant-message');
       const content = node('div', '', 'assistant-content');
-      content.append(node('div', message.content || ''), node('small', '机器人'));
+      const failure = view.error?.code === 'ACTION_FAILED' &&
+        message.message_id === view.turn_id + ':error:' + view.error.error_id;
+      const text = failure && view.error.message ? view.error.message : message.content;
+      content.append(node('div', text || ''), node('small', '机器人'));
       item.append(node('span', '✦', 'assistant-mark'), content);
       return item;
     }
