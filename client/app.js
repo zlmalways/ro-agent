@@ -922,7 +922,10 @@ function navigate() {
     if (a.hash === '#' + page) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
-  if (page !== 'robots') workflows.render(null, false);
+  if (page !== 'robots') {
+    workflows.render(null, false);
+    fleetDetailKey = null;
+  }
   $('lookup-form').hidden = page !== 'tasks';
   if (page !== 'tasks') {
     lookupRequest++;
@@ -943,7 +946,6 @@ function navigate() {
     stopFleetStream();
     fleetView = null;
     fleetError = '';
-    fleetDetailKey = null;
   }
   if (page === 'tasks') taskHistory.enter();
 }
