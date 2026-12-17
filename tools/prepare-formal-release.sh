@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installed in D:/ro-agent-data/releases; implementation is maintained with v1.
 set -euo pipefail
-source_dir="${RO_AGENT_SOURCE_DIR:-/d/codex_chat/2026-10-25/new-chat/ro-agent-mac-recovery}"
+source_dir="${RO_AGENT_SOURCE_DIR:-/d/codex_chat/ro-agent-v1}"
 releases_dir="${RO_AGENT_RELEASES_DIR:-/d/ro-agent-data/releases}"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' '用法：bash prepare-formal-release.sh [--check]' \
