@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 
 from robot_agent.domain.models import CandidatePlan, DependencyUnavailable, ModelOutputError, PlanError
+from robot_agent.domain.validation import ROTATE_CLOCKWISE_90, ROTATE_COUNTERCLOCKWISE_90
 
 
 log = logging.getLogger(__name__)
@@ -18,7 +19,12 @@ PLANNING_RULES = (
     "问候、普通咨询、解释和无需机器人动作的交流返回 outcome=reply、text；text 是直接给用户的自然语言回复，不能为空。"
     "不要把普通问候或咨询当成缺少任务信息的澄清，不要为普通回复生成动作或声称机器人已经执行。"
     "需要执行时返回 outcome=plan 和 steps；步骤必须按顺序执行，第一步 depends_on 为空，后续步骤只依赖前一步。"
-    "move_to 的 args 必须是 {location}，vla_skill 的 args 必须是 {skill_id}，只能使用资料中出现的地点和技能标识。"
+    "move_to 的 args 只能有一个字段。去指定地点时用 location，值必须来自 waypoints。"
+    f"原地顺时针旋转 90 度（向右转四分之一圈）时用 motion，值为 {ROTATE_CLOCKWISE_90}，"
+    f"原地逆时针旋转 90 度（向左转四分之一圈）时用 motion，值为 {ROTATE_COUNTERCLOCKWISE_90}，"
+    "仅当用户要求原地旋转时，才从 motions 中选择 motion，不传 location。"
+    "motions 为空时不可旋转，不影响按 waypoints 选择地点。旋转方向或角度不明确时先追问，不得用其他动作替代。"
+    "vla_skill 的 args 必须是 {skill_id}，只能使用资料中出现的技能标识。"
     "执行任务缺少必要信息或需要用户选择时，用 outcome=reply 追问，把问题写在 text 中，steps 留空。"
     "能力不支持时返回 outcome=unsupported、reason，不能返回步骤。"
     "所有结果包含 outcome、text、steps、question、required_slots、reason。reply 的 steps、required_slots 为空数组，question、reason 为空字符串；其他结果的 text 为空字符串。"
@@ -39,13 +45,24 @@ _PLAN_SCHEMA = _object_schema(
     steps={"type": "array", "items": _object_schema(
         step_id=_STRING,
         action={"type": "string", "enum": ["move_to", "vla_skill"]},
-        args={"anyOf": [_object_schema(location=_STRING), _object_schema(skill_id=_STRING)]},
+        args={"anyOf": [
+            _object_schema(location=_STRING),
+            _object_schema(motion={"type": "string", "enum": [ROTATE_CLOCKWISE_90, ROTATE_COUNTERCLOCKWISE_90]}),
+            _object_schema(skill_id=_STRING),
+        ]},
         depends_on=_STRINGS,
     )},
     question=_STRING,
     required_slots=_STRINGS,
     reason=_STRING,
 )
+
+
+def _available_motions(snapshot):
+    if ("move_to" in snapshot.skills and "move_to" in snapshot.allowed_actions
+            and snapshot.readiness.get("nav_server_ready") is True):
+        return [ROTATE_CLOCKWISE_90, ROTATE_COUNTERCLOCKWISE_90]
+    return []
 
 
 def _responses_text(body):
@@ -91,6 +108,7 @@ class OpenAICompatiblePlanner:
             "robot_context": {
                 "skills": sorted(snapshot.skills),
                 "waypoints": sorted(snapshot.waypoints),
+                "motions": _available_motions(snapshot),
                 "brain_skills": sorted(snapshot.brain_skills),
                 "capability_labels": dict(snapshot.capability_labels),
                 "environment_labels": dict(snapshot.environment_labels),
@@ -256,6 +274,7 @@ class OpenAICompatiblePlanner:
         context = json.dumps({
             "goal": goal, "answers": answers,
             "skills": sorted(snapshot.skills), "waypoints": sorted(snapshot.waypoints),
+            "motions": _available_motions(snapshot),
             "brain_skills": sorted(snapshot.brain_skills),
             "capability_labels": dict(snapshot.capability_labels),
             "environment_labels": dict(snapshot.environment_labels),

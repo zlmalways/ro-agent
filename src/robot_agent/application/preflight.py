@@ -36,7 +36,7 @@ def _readiness_failure(snapshot, step, field, expected):
         "age_seconds_at_capture": age,
         "step_id": step.step_id,
         "action": step.action,
-        "target": step.args.get("location") if step.action == "move_to" else step.args.get("skill_id"),
+        "target": step.args.get("motion") or step.args.get("location") or step.args.get("skill_id"),
     }
 
 

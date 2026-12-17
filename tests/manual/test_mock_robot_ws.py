@@ -131,6 +131,26 @@ async def test_releasing_current_action_reports_idle_immediately(cancel):
             assert (await receive())["state"] == "running"
 
 
+@pytest.mark.parametrize("args,expected", [
+    ({"motion": "rotate_clockwise_90"}, "running"),
+    ({"motion": "rotate_counterclockwise_90"}, "running"),
+    ({"motion": "rotate_clockwise_180"}, "failed"),
+    ({"motion": "rotate_clockwise_90", "location": "前台"}, "failed"),
+    ({"motion": "rotate_clockwise_90", "wz": 1}, "failed"),
+    ({"location": "前台"}, "running"),
+])
+def test_simulator_move_arguments(args, expected):
+    robot = Simulator("sim-cmd", "模拟地图", ["前台"], [], 5)
+    frame = {"type": "command", "cmd_id": "move", "skill": "move_to", "args": args}
+    response = robot.handle(frame, 10)
+    assert response["state"] == expected
+    assert robot.handle(frame, 11) == response
+    if expected == "running":
+        assert robot.finish_at == 15
+    else:
+        assert robot.active is None
+
+
 async def test_cancel_stops_only_matching_command_and_replays_its_final_status():
     robot = Simulator("sim-cmd", "模拟地图", ["前台"], ["pick"], 1.0)
     async with connected_simulator(robot) as ws:

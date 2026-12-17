@@ -6,6 +6,8 @@ from .models import (
 )
 
 
+ROTATE_CLOCKWISE_90 = "rotate_clockwise_90"
+ROTATE_COUNTERCLOCKWISE_90 = "rotate_counterclockwise_90"
 ROBOT_ACTION_CATALOG = ActionCatalog({"move_to": ("location",), "vla_skill": ("skill_id",)})
 
 
@@ -44,6 +46,11 @@ def validate_plan(candidate: CandidatePlan, snapshot: ContextSnapshot, catalog: 
             reject("ACTION_UNSUPPORTED", f"动作 {step.action!r} 不在本次提供的机器人动作清单中。",
                    source="resources")
         required = catalog.required[step.action]
+        if step.action == "move_to" and "motion" in step.args:
+            required = ("motion",)
+            if step.args.get("motion") not in (ROTATE_CLOCKWISE_90, ROTATE_COUNTERCLOCKWISE_90):
+                reject("invalid action parameters",
+                       f"步骤 {step.step_id!r} 的 motion 只支持两个 90° 旋转动作。")
         if set(step.args) != set(required):
             reject("invalid action parameters",
                    f"步骤 {step.step_id!r} 的 args 字段必须且只能包含 {list(required)!r}。")
@@ -51,12 +58,14 @@ def validate_plan(candidate: CandidatePlan, snapshot: ContextSnapshot, catalog: 
             reject("empty or invalid action parameter", f"步骤 {step.step_id!r} 的参数值必须是非空字符串。")
         refs = []
         if step.action == "move_to":
-            ref = snapshot.waypoints.get(step.args["location"])
-            if not ref:
-                reject("WAYPOINT_UNVERIFIED",
-                       f"地点 {step.args['location']!r} 不在本次提供的可用地点清单中，请使用准确名称；信息不足时澄清。",
-                       source="resources")
-            refs.append(ref)
+            # Fixed rotations have no waypoint resource. The plan already retains the snapshot.
+            if "location" in step.args:
+                ref = snapshot.waypoints.get(step.args["location"])
+                if not ref:
+                    reject("WAYPOINT_UNVERIFIED",
+                           f"地点 {step.args['location']!r} 不在本次提供的可用地点清单中，请使用准确名称；信息不足时澄清。",
+                           source="resources")
+                refs.append(ref)
         elif step.action == "vla_skill":
             ref = snapshot.brain_skills.get(step.args["skill_id"])
             if not ref:

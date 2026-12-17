@@ -244,8 +244,12 @@ class Resources:
                 target = CandidateStep(str(index), action, step["args"], ())
                 try:
                     validate_plan(CandidatePlan("plan", (target,)), snapshot, ROBOT_ACTION_CATALOG)
+                    if (action == "move_to" and "motion" in target.args
+                            and snapshot.readiness.get("nav_server_ready") is not True):
+                        raise PlanError("MOTION_UNAVAILABLE")
                 except PlanError as exc:
                     message = {"WAYPOINT_UNVERIFIED": "地点已不可用", "SKILL_UNVERIFIED": "技能已不可用",
+                               "MOTION_UNAVAILABLE": "原地旋转暂不可用",
                                "ACTION_UNSUPPORTED": "动作不受该机器人支持"}.get(exc.reason, "动作参数无效")
                     raise PlanError(f"第 {index} 步的{message}，请重新选择。") from None
             return await tx.save_robot_workflow(context.customer_id, binding_id, workflow_id or str(uuid4()),

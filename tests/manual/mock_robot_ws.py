@@ -117,7 +117,10 @@ class Simulator:
         if self.active is not None:
             reply = status(key, "failed", "simulator busy")
         elif not isinstance(args, dict) or not (
-            (skill == "move_to" and args.get("location") in self.waypoints)
+            (skill == "move_to" and len(args) == 1 and (
+                args.get("location") in self.waypoints
+                or args.get("motion") in ("rotate_clockwise_90", "rotate_counterclockwise_90")
+            ))
             or (skill == "vla_skill" and args.get("skill_id") in self.skill_ids)
         ):
             reply = status(key, "failed", "unknown action, waypoint or skill")

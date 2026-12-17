@@ -14,7 +14,7 @@ from robot_agent.domain.models import (
 )
 from robot_agent.domain.errors import action_failure_details, error_code, make_error, public_error, stop_task
 from robot_agent.domain.conversation import conversation_interaction, execution_pause_blocker
-from robot_agent.domain.validation import validate_plan
+from robot_agent.domain.validation import ROTATE_CLOCKWISE_90, ROTATE_COUNTERCLOCKWISE_90, validate_plan
 
 from .scheduling import AllocationResult, schedule
 from .executor import Executor
@@ -27,6 +27,10 @@ from robot_agent.domain.transitions import (
 
 def step_description(action, args, labels):
     if action == "move_to":
+        if args.get("motion") == ROTATE_CLOCKWISE_90:
+            return "原地顺时针旋转 90°"
+        if args.get("motion") == ROTATE_COUNTERCLOCKWISE_90:
+            return "原地逆时针旋转 90°"
         return "导航到：" + str(args.get("location", ""))
     skill_id = str(args.get("skill_id", ""))
     return "调用技能：" + labels.get(skill_id, skill_id)
@@ -60,8 +64,7 @@ def task_view(task, allocation_robot_binding_id=None):
                            "args": dict(command.wire_args), "dispatch_state": command.dispatch_state,
                            "outcome": command.outcome, "evidence_ids": command.evidence_ids,
                            "evidence_conflict": command.evidence_conflict,
-                           "description": ("导航到：" + str(command.wire_args.get("location", ""))
-                                           if command.wire_skill == "move_to" else "调用技能：" + str(command.wire_args.get("skill_id", "")))}
+                           "description": step_description(command.wire_skill, command.wire_args, {})}
                           for command in task.commands), task.clarification_id,
                     tuple({"step_id": step.step_id, "action": step.action, "args": dict(step.args), "depends_on": step.depends_on,
                            "source_refs": step.source_refs,

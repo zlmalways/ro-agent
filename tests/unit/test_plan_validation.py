@@ -1,9 +1,20 @@
 """Behavior fixtures: deliberately fabricated test capabilities, never deployment data."""
 
+from dataclasses import replace
+
 import pytest
 
-from robot_agent.domain.models import ActionCatalog, CandidatePlan, ContextSnapshot, PlanError
-from robot_agent.domain.validation import validate_plan
+from robot_agent.adapters.identity import ConfiguredIdentity
+from robot_agent.adapters.llm import _available_motions
+from robot_agent.adapters.policy import ConfiguredPolicy
+from robot_agent.application.executor import Executor
+from robot_agent.application.preflight import Preflight
+from robot_agent.application.task_service import task_view
+from robot_agent.domain.models import (
+    ActionCatalog, CandidatePlan, ContextSnapshot, Plan, PlanError, ReadinessBlocked, Task, TrustedContext,
+)
+from robot_agent.domain.validation import ROBOT_ACTION_CATALOG, validate_plan
+from robot_agent.protocol.dlv0_schema import command_frame
 
 
 def snapshot():
@@ -39,6 +50,62 @@ def test_validated_steps_have_server_generated_evidence():
 def test_unsupported_or_unverified_action_cannot_be_validated(step):
     with pytest.raises(PlanError):
         validate_plan(candidate([step]), snapshot(), ActionCatalog({"move_to": ("location",), "vla_skill": ("skill_id",)}))
+
+
+@pytest.mark.parametrize("args", [
+    {"location": "test-table", "motion": "rotate_clockwise_90"},
+    {"motion": "rotate_clockwise_90", "wz": -1.0},
+    {"motion": "rotate_counterclockwise_180"},
+    {"motion": None},
+    {},
+])
+def test_motion_rejects_unknown_and_mixed_parameters(args):
+    plan = candidate([{"step_id": "s1", "action": "move_to", "args": args, "depends_on": []}])
+    with pytest.raises(PlanError, match="invalid action parameters"):
+        validate_plan(plan, snapshot(), ROBOT_ACTION_CATALOG)
+
+
+async def test_rotation_uses_navigation_readiness_without_a_waypoint():
+    args = {"motion": "rotate_clockwise_90"}
+    request = candidate([{"step_id": "s1", "action": "move_to", "args": args, "depends_on": []}])
+    current = replace(snapshot(), waypoints={}, readiness={"nav_server_ready": True})
+    assert _available_motions(current) == ["rotate_clockwise_90", "rotate_counterclockwise_90"]
+    assert _available_motions(replace(current, allowed_actions=frozenset())) == []
+    assert _available_motions(replace(current, skills=frozenset())) == []
+    with pytest.raises(PlanError, match="ACTION_UNSUPPORTED"):
+        validate_plan(request, replace(current, allowed_actions=frozenset()), ROBOT_ACTION_CATALOG)
+    context = TrustedContext(current.customer_id, "user", "test-user")
+    identity = ConfiguredIdentity(users={"test": {"customer_id": context.customer_id, "actor_id": context.actor_id}},
+                                  robots={})
+    policy = ConfiguredPolicy(identity, version="test", actions={context.customer_id: {"move_to": "allow"}},
+                              approval_ttl_seconds=60)
+    preflight = Preflight(ROBOT_ACTION_CATALOG, policy)
+    checked = await preflight.check(context, request, current)
+    assert checked.authorization == "allow"
+    assert checked.validation.steps[0].source_refs == ()
+    assert checked.validation.snapshot_id == current.snapshot_id
+    plan = Plan("p", 1, checked.validation.steps, current.snapshot_id)
+    task = Task("t", context.customer_id, "user", context.actor_id, "顺时针转90度",
+                state="READY", plan=plan, snapshot=current)
+    change = Executor().prepare(task)
+    frame = command_frame(change.command)
+    assert frame["skill"] == "move_to" and frame["args"] == args
+    view = task_view(change.task)
+    assert view.plan_steps[0]["description"] == view.result_summary[0]["description"] == "原地顺时针旋转 90°"
+    counter = candidate([{"step_id": "s1", "action": "move_to",
+                          "args": {"motion": "rotate_counterclockwise_90"}, "depends_on": []}])
+    checked_counter = await preflight.check(context, counter, current)
+    assert checked_counter.validation.steps[0].args == {"motion": "rotate_counterclockwise_90"}
+    for readiness in ({}, {"nav_server_ready": False}):
+        with pytest.raises(ReadinessBlocked) as exc:
+            await preflight.check(context, plan, replace(current, readiness=readiness), phase="dispatch")
+        failure = exc.value.details["checks"][0]
+        assert failure["field"] == "nav_server_ready" and failure["target"] == args["motion"]
+    waypoint = candidate([{"step_id": "s1", "action": "move_to",
+                           "args": {"location": "test-table"}, "depends_on": []}])
+    with pytest.raises(ReadinessBlocked) as exc:
+        await preflight.check(context, waypoint, replace(snapshot(), readiness={"nav_server_ready": False}))
+    assert exc.value.details["checks"][0]["field"] == "nav_server_ready"
 
 
 def test_cyclic_dependencies_are_rejected():

@@ -425,6 +425,25 @@ async def test_later_approval_cannot_take_ahead_of_waiting_plan(fleet):
     assert [frame["plan_id"] for frame in frames["A"]] == [holder.plan_id, holder.plan_id, first.plan_id]
 
 
+async def test_rotation_workflow_rechecks_navigation_before_saving_and_starting(fleet, postgres_store):
+    service, robot, resources, _, sessions, frames, connect = fleet
+    await connect("A")
+    context = replace(USER, roles=frozenset({"approver", "maintainer"}))
+    binding = "test-binding"
+    steps = [{"action": "move_to", "args": {"motion": "rotate_counterclockwise_90"}}]
+    await robot.handle(sessions["A"], {"type": "readiness", "waypoint_names": [], "nav_server_ready": True})
+    flow = await resources.save_workflow(context, binding, None, "rotate", steps, None)
+    held = await service.reserve_workflow(context, binding, flow["workflow_id"], flow["version"], "select")
+    task = await service.get(context, held["task_id"])
+    await robot.handle(sessions["A"], {"type": "readiness", "nav_server_ready": False})
+    with pytest.raises(PlanError, match="原地旋转暂不可用"):
+        await resources.save_workflow(context, binding, None, "another rotation", steps, None)
+    await service.start_workflow(context, binding, task.turn_id, task.version, "start")
+    blocked = await service.get(context, held["task_id"])
+    assert blocked.reason_code == "READINESS_UNKNOWN" and not frames["A"]
+    assert not await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard")
+
+
 async def test_workflow_start_and_resume_use_reserved_robot_without_a_poll(fleet, postgres_store):
     service, robot, resources, _, sessions, frames, connect = fleet
     await connect("A")
