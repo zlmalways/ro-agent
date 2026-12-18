@@ -26,6 +26,13 @@ class StartupError(Exception):
     """A safe, user-facing error that never includes credential values."""
 
 
+class ListenerFailure(StartupError):
+    """The HTTP listener stopped unexpectedly after startup."""
+
+
+LISTENER_FAILURE_EXIT_CODE = 75
+
+
 def require(condition, message):
     if not condition:
         raise StartupError(message)
@@ -383,6 +390,8 @@ async def run(settings):
             require(not server.force_exit, "平台被再次中断，未确认正常关闭。")
             require(not getattr(lifespan, "error_occurred", False), "平台启动或关闭失败，请检查上方应用日志。")
             require(not getattr(lifespan, "shutdown_failed", False), "平台关闭失败，请检查上方应用日志。")
+        if server.listener_failure is not None:
+            raise ListenerFailure(server.listener_failure)
         require(server.started, "平台启动未完成，请检查上方应用日志。")
     finally:
         listener.close()
@@ -427,6 +436,9 @@ def main():
     except KeyboardInterrupt:
         announce("已响应 Ctrl+C，退出平台启动入口；数据库保持运行。")
         return 0
+    except ListenerFailure as exc:
+        print(f"平台监听异常：{exc}；平台已退出，请由外部启动程序重启。", file=sys.stderr, flush=True)
+        return LISTENER_FAILURE_EXIT_CODE
     except StartupError as exc:
         print(f"启动失败：{exc}", file=sys.stderr, flush=True)
         return 1

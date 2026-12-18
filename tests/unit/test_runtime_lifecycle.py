@@ -1,7 +1,9 @@
 import asyncio
 
 import pytest
+import uvicorn
 
+from robot_agent.deployment import PlatformServer
 from robot_agent.domain.models import DependencyUnavailable
 from robot_agent.runtime import Runtime
 
@@ -19,6 +21,44 @@ class OwnerFixture:
 
     async def close(self):
         self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_platform_server_stops_when_http_listener_is_no_longer_serving():
+    async def app(scope, receive, send):
+        pass
+
+    class ClosedServer:
+        sockets = ()
+
+        def is_serving(self):
+            return False
+
+    class BrokenSocket:
+        def fileno(self):
+            return -1
+
+    class BrokenServer:
+        def is_serving(self):
+            return True
+
+        @property
+        def sockets(self):
+            return (BrokenSocket(),)
+
+    for broken in (ClosedServer(), BrokenServer()):
+        server = PlatformServer(uvicorn.Config(app))
+        server.servers = [broken]
+        assert await server.on_tick(9) is False
+        assert await server.on_tick(10) is True
+        assert server.should_exit is True
+        assert server.listener_failure == "HTTP 监听 socket 已关闭"
+
+    server = PlatformServer(uvicorn.Config(app))
+    server.servers = [ClosedServer()]
+    server.should_exit = True
+    assert await server.on_tick(10) is True
+    assert server.listener_failure is None
 
 
 async def test_runtime_retries_scanning_after_dependency_failure():

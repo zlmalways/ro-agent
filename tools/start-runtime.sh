@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
         --help|-h)
             printf '%s\n' '用法：bash start-{dev,formal}.sh [--config JSON路径] [--check|--check-db]' \
                 '--check 校验配置和依赖；--check-db 额外只读核对数据库。两者都不启停服务或执行迁移。' \
-                '正常启动：核对配置→启动或复用数据库→核对连接→应用执行迁移并启动。Ctrl+C 只停止平台。'
+                '正常启动：核对配置→启动或复用数据库→核对连接→应用执行迁移并启动。Ctrl+C 只停止平台；监听异常会自动重启。'
             exit 0 ;;
         *) printf '未知参数：%s\n' "$1" >&2; exit 2 ;;
     esac
@@ -47,6 +47,41 @@ if [[ ${#check_args[@]} -eq 0 ]]; then
     exec > >(tee -a -i -- "$log_file") 2>&1
     printf '本次 %s 启动日志：%s\n' "$environment" "$log_file"
 fi
-exec "$(cygpath -u "$python_path")" -B -u \
-    "$(cygpath -w "$project_dir/tools/dev_runtime.py")" \
-    --environment "$environment" --config "$RO_AGENT_RUNTIME_CONFIG" "${check_args[@]}"
+runtime_command=("$(cygpath -u "$python_path")" -B -u
+    "$(cygpath -w "$project_dir/tools/dev_runtime.py")"
+    --environment "$environment" --config "$RO_AGENT_RUNTIME_CONFIG")
+
+if [[ ${#check_args[@]} -gt 0 ]]; then
+    exec "${runtime_command[@]}" "${check_args[@]}"
+fi
+
+# Must match LISTENER_FAILURE_EXIT_CODE in dev_runtime.py.
+listener_failure=75
+max_listener_restarts=3
+restart_delay_seconds=3
+restart_window_seconds=60
+restart_times=()
+while :; do
+    if "${runtime_command[@]}"; then
+        exit 0
+    else
+        runtime_status=$?
+    fi
+    if (( runtime_status != listener_failure )); then
+        exit "$runtime_status"
+    fi
+
+    # Count actual restarts in the trailing minute, excluding the initial launch.
+    while (( ${#restart_times[@]} && SECONDS - restart_times[0] >= restart_window_seconds )); do
+        restart_times=("${restart_times[@]:1}")
+    done
+    if (( ${#restart_times[@]} >= max_listener_restarts )); then
+        printf '监听异常，最近 %d 秒已自动重启 %d 次，停止重试。\n' \
+            "$restart_window_seconds" "$max_listener_restarts" >&2
+        exit "$runtime_status"
+    fi
+    printf '检测到 HTTP 监听异常（退出码 %d），%d 秒后自动重启。\n' \
+        "$runtime_status" "$restart_delay_seconds"
+    sleep "$restart_delay_seconds"
+    restart_times+=("$SECONDS")
+done

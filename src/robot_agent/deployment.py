@@ -1,6 +1,7 @@
 """Explicit deployment assembly. No production secrets are fetched automatically."""
 
 from contextlib import asynccontextmanager
+import logging
 import os
 from pathlib import Path
 import socket
@@ -27,9 +28,27 @@ from robot_agent.runtime import Runtime, RuntimeOwnership, SubmissionOrderQueue
 
 
 _ASR_NOT_LOADED = object()
+_log = logging.getLogger(__name__)
 
 
 class PlatformServer(uvicorn.Server):
+    listener_failure = None
+
+    async def on_tick(self, counter):
+        should_exit = await super().on_tick(counter)
+        # Uvicorn runs ten ticks per second. Respect a requested shutdown first.
+        if should_exit or counter % 10:
+            return should_exit
+        # On Windows a failed accept can close the socket while is_serving() is still true.
+        for server in self.servers:
+            sockets = server.sockets
+            if not server.is_serving() or not sockets or any(sock.fileno() < 0 for sock in sockets):
+                self.listener_failure = "HTTP 监听 socket 已关闭"
+                _log.error("%s，准备退出，地址 %s:%s", self.listener_failure, self.config.host, self.config.port)
+                self.should_exit = True
+                return True
+        return False
+
     async def shutdown(self, sockets=None):
         # Uvicorn waits for HTTP responses before it runs the app's lifespan cleanup.
         store = self.config.app.state.service.store
