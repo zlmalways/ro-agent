@@ -45,6 +45,11 @@ class RobotApprovalInput(BaseModel):
     expected_version: int = Field(strict=True, ge=1)
 
 
+class VlaSkillSettingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    keep_grippers_on_ready: StrictBool
+
+
 async def web_context(request):
     authorization = request.headers.get("authorization", "")
     if not authorization.startswith("Bearer "):
@@ -221,5 +226,19 @@ async def set_robot_approval(binding_id: str, body: RobotApprovalInput, request:
         raise HTTPException(403, str(exc)) from None
     except ConflictError as exc:
         raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.put("/api/robot-agent/robots/{binding_id}/vla-skills/{skill_id}/settings")
+async def set_vla_skill_setting(binding_id: str, skill_id: str, body: VlaSkillSettingInput, request: Request):
+    context = await web_context(request)
+    try:
+        if request.app.state.resources is None:
+            raise DependencyUnavailable("RESOURCES_UNAVAILABLE")
+        return await request.app.state.resources.set_vla_skill_setting(
+            context, binding_id, skill_id, body.keep_grippers_on_ready)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
     except PlanError as exc:
         raise HTTPException(422, str(exc)) from None

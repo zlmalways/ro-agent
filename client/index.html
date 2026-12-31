@@ -82,6 +82,13 @@
         <p class="hint robot-approval-note">只影响新生成的计划；已有计划按生成时的审批规则继续，等待批准的旧计划仍需批准。开启后仍会检查计划、操作权限和机器人状态。</p>
         <p id="robot-approval-feedback" class="hint" role="status" aria-live="polite"></p>
       </section>
+      <section id="robot-vla-skills" class="robot-approval" aria-labelledby="robot-vla-skills-title" hidden>
+        <div class="robot-approval-row">
+          <div class="robot-approval-copy"><h3 id="robot-vla-skills-title">VLA 技能夹爪设置</h3><p class="hint">开启后，执行该技能回 ready 阶段保持当前夹爪闭合程度，直到模型输出首段动作再接管。</p></div>
+        </div>
+        <div id="robot-vla-skills-list"></div>
+        <p id="robot-vla-skills-feedback" class="hint" role="status" aria-live="polite"></p>
+      </section>
       <p id="robot-status" role="status">请先设置访问凭据。</p><dl id="robot-fields"></dl></div></section>
     <section id="settings" hidden><form id="settings-form" class="card"><h2>连接工作台</h2>
       <label>访问凭据<input id="credential" type="password" autocomplete="off" spellcheck="false"></label>
@@ -129,5 +136,5 @@
   <p id="task-alert" class="task-notification" role="status" aria-live="polite"></p>
   <script src="/client/task-history.js?v=global-history-1" defer></script>
   <script src="/client/workflows.js?v=nav-motion-1" defer></script>
-  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=last-action-1" defer></script><script src="/client/app.js?v=nav-motion-1" defer></script>
+  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=last-action-1" defer></script><script src="/client/app.js?v=vla-gripper-1" defer></script>
 </body></html>

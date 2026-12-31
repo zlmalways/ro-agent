@@ -55,6 +55,7 @@ let fleetStream = null, fleetReconnect = null;
 const fleetButtons = new Map();
 let fleetDetailKey = null;
 let fleetApprovalSaving = false, fleetApprovalMinVersion = 0, fleetApprovalFeedback = '';
+let fleetSkillSaving = false, fleetSkillFeedback = '';
 let returnPage = 'home';
 let lookupRequest = 0;
 const stopRequests = new Map();
@@ -629,7 +630,10 @@ function resetIdentity() {
   fleetApprovalSaving = false;
   fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
+  fleetSkillSaving = false;
+  fleetSkillFeedback = '';
   renderRobotApproval();
+  renderRobotVlaSkills();
   $('robot-list').replaceChildren();
   credential = '';
   actorId = '';
@@ -738,6 +742,67 @@ $('robot-approval-toggle').onclick = async () => {
   }
 };
 
+function renderRobotVlaSkills() {
+  const detail = selectedFleetDetail();
+  const entries = Object.entries(detail?.capability?.entries || {});
+  const section = $('robot-vla-skills');
+  if (!section) return;
+  section.hidden = page !== 'robots' || !detail || !entries.length;
+  const list = $('robot-vla-skills-list');
+  const feedback = $('robot-vla-skills-feedback');
+  if (section.hidden) {
+    list?.replaceChildren();
+    if (feedback) feedback.textContent = '';
+    return;
+  }
+  const settings = detail.vla_skill_settings || {};
+  const bindingId = detail.robot.binding_id;
+  list.replaceChildren();
+  for (const [skillId, label] of entries) {
+    const enabled = settings?.[skillId]?.keep_grippers_on_ready === true;
+    const row = node('div', '', 'robot-approval-row');
+    const copy = node('div', '', 'robot-approval-copy');
+    copy.append(node('strong', label), node('p', skillId, 'hint'));
+    const control = node('div', '', 'robot-approval-control');
+    const stateText = node('span', fleetSkillSaving ? '正在保存…' : enabled ? '保持夹爪' : '默认重置');
+    const toggle = node('button', '', 'robot-approval-switch');
+    toggle.type = 'button';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-checked', String(enabled));
+    toggle.setAttribute('aria-label', label + '回 ready 保持夹爪');
+    toggle.disabled = Boolean(fleetError || fleetSkillSaving);
+    toggle.append(node('span', ''));
+    toggle.onclick = async () => {
+      if (fleetError || fleetSkillSaving) return;
+      const epoch = identityEpoch;
+      fleetSkillSaving = true;
+      fleetSkillFeedback = '';
+      renderRobotVlaSkills();
+      try {
+        const updated = await api(
+          '/robots/' + encodeURIComponent(bindingId) + '/vla-skills/' + encodeURIComponent(skillId) + '/settings',
+          {method: 'PUT', headers: {'Content-Type': 'application/json'},
+           body: JSON.stringify({keep_grippers_on_ready: !enabled})});
+        if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+        detail.vla_skill_settings = updated.vla_skill_settings || {};
+        fleetSkillFeedback = '已保存：「' + label + '」回 ready 时' + (updated.keep_grippers_on_ready ? '保持夹爪。' : '恢复默认重置。');
+      } catch (error) {
+        if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+        fleetSkillFeedback = error.status === 403 ? '当前账号没有修改技能设置的权限。' : '保存失败：' + error.message;
+      } finally {
+        if (epoch === identityEpoch) {
+          fleetSkillSaving = false;
+          renderRobotVlaSkills();
+        }
+      }
+    };
+    control.append(stateText, toggle);
+    row.append(copy, control);
+    list.append(row);
+  }
+  feedback.textContent = fleetSkillFeedback;
+}
+
 function selectedFleetDetail() {
   const detail = fleetView?.detail;
   return detail?.robot.binding_id === fleetSelection ? detail : null;
@@ -778,7 +843,8 @@ function renderFleet(ids = new Set([...fleetButtons.keys(), ...(fleetView?.robot
   // Ignore report timestamps when the values displayed on screen have not changed.
   const key = JSON.stringify([page, fleetSelection, fleetError, !!fleetView, detail?.robot, s?.readiness,
     s?.skills, s?.allowed_actions, s?.brain_skills, s?.waypoints, s?.environment_labels, s?.capability_labels,
-    detail?.capability, detail?.environment, detail?.approval_settings, detail?.availability, detail?.workflows]);
+    detail?.capability, detail?.environment, detail?.approval_settings, detail?.vla_skill_settings,
+    detail?.availability, detail?.workflows]);
   if (key === fleetDetailKey) return;
   fleetDetailKey = key;
   $('robot-fields').replaceChildren();
@@ -807,6 +873,7 @@ function renderFleet(ids = new Set([...fleetButtons.keys(), ...(fleetView?.robot
   else if (fleetSelection) $('robot-status').textContent = '正在读取 ' + fleetSelection + ' 的资料。';
   else $('robot-status').textContent = fleetView ? '当前客户尚未登记机器人。' : '正在读取舰队资料。';
   renderRobotApproval();
+  renderRobotVlaSkills();
 }
 
 function stopFleetStream() {
@@ -830,6 +897,7 @@ function selectFleetRobot(bindingId) {
   fleetSelection = bindingId;
   fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
+  fleetSkillFeedback = '';
   renderFleet([previous, bindingId]);
   watchFleet();
 }

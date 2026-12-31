@@ -29,8 +29,19 @@ _TERMINAL_STATES_SQL = ", ".join(f"'{state}'" for state in sorted(TERMINAL_TASK_
 _BINDING_COLUMNS = (
     "customer_id, binding_id, wire_robot_id, credential_ref, allowed_capabilities, enabled, "
     "connection_generation, isolation_reason, isolation_evidence_refs, version, approval_bypass, "
-    "approval_bypass_version, approval_bypass_updated_by, approval_bypass_updated_at"
+    "approval_bypass_version, approval_bypass_updated_by, approval_bypass_updated_at, "
+    "vla_skill_settings"
 )
+
+
+def _binding_row(row):
+    data = dict(row)
+    raw = data.get("vla_skill_settings")
+    if isinstance(raw, str):
+        data["vla_skill_settings"] = json.loads(raw)
+    elif raw is None:
+        data["vla_skill_settings"] = {}
+    return data
 
 
 def _json(value):
@@ -231,7 +242,7 @@ class TaskTransaction:
         self._check_customer(customer_id)
         query = f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND binding_id=$2"
         row = await self.connection.fetchrow(query + (" FOR UPDATE" if for_update else ""), customer_id, binding_id)
-        return dict(row) if row else None
+        return _binding_row(row) if row else None
 
     async def task_allocation_binding(self, task):
         self._check_customer(task.customer_id)
@@ -795,7 +806,7 @@ class TaskTransaction:
         await self.connection.execute("SELECT pg_advisory_xact_lock($1)", int.from_bytes(digest[:8], "big", signed=True))
         row = await self.connection.fetchrow("SELECT * FROM ra_inputs WHERE customer_id=$1 AND actor_id=$2 AND operation='audio' AND key=$3",
                                              context.customer_id, context.actor_id, key)
-        return dict(row) if row else None
+        return _binding_row(row) if row else None
 
     async def insert_input(self, context, key, input_id, digest):
         await self.connection.execute("""INSERT INTO ra_inputs (customer_id,actor_id,operation,key,input_id,request_digest,state)
@@ -982,12 +993,29 @@ class SystemTaskTransaction(TaskTransaction):
         if row is None:
             raise ConflictError("ROBOT_APPROVAL_SETTINGS_CHANGED")
         self.fleet_changes.add((context.customer_id, binding_id))
-        return dict(row)
+        return _binding_row(row)
+
+    async def set_vla_skill_setting(self, context, binding_id, skill_id, keep_grippers_on_ready):
+        current = await self.get_binding(context.customer_id, binding_id, for_update=True)
+        if current is None:
+            raise PermissionError("RESOURCE_BINDING_DENIED")
+        settings = dict(current.get("vla_skill_settings") or {})
+        if keep_grippers_on_ready:
+            settings[skill_id] = {"keep_grippers_on_ready": True}
+        else:
+            settings.pop(skill_id, None)
+        row = await self.connection.fetchrow(
+            f"""UPDATE ra_robot_bindings SET vla_skill_settings=$3::jsonb
+                WHERE customer_id=$1 AND binding_id=$2
+                RETURNING {_BINDING_COLUMNS}""",
+            context.customer_id, binding_id, _json(settings))
+        self.fleet_changes.add((context.customer_id, binding_id))
+        return _binding_row(row)
 
     async def customer_bindings(self, customer_id, *, include_disabled=False):
         rows = await self.connection.fetch(f"SELECT {_BINDING_COLUMNS} FROM ra_robot_bindings WHERE customer_id=$1 AND ($2 OR enabled=true) ORDER BY binding_id",
                                            customer_id, include_disabled)
-        return [dict(row) for row in rows]
+        return [_binding_row(row) for row in rows]
 
     async def put_resource(self, context, binding_id, kind, entries, source_refs):
         revision = await self.connection.fetchval("SELECT coalesce(max(revision),0)+1 FROM ra_resource_versions"

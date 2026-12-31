@@ -88,6 +88,28 @@ class Resources:
         )
         return self._approval_settings(context, updated)
 
+    async def set_vla_skill_setting(self, context, binding_id, skill_id, keep_grippers_on_ready):
+        if context.actor_kind != "user" or "maintainer" not in context.roles:
+            raise PermissionError("ROBOT_SKILL_SETTINGS_DENIED")
+        if not isinstance(skill_id, str) or not skill_id.strip() or type(keep_grippers_on_ready) is not bool:
+            raise PlanError("INVALID_VLA_SKILL_SETTINGS")
+        skill_id = skill_id.strip()
+        async with self.store.system_unit_of_work() as tx:
+            binding = await tx.get_binding(context.customer_id, binding_id)
+            if binding is None:
+                raise PermissionError("RESOURCE_BINDING_DENIED")
+            updated = await tx.set_vla_skill_setting(context, binding_id, skill_id, keep_grippers_on_ready)
+        logging.getLogger(__name__).info(
+            "robot_vla_skill_setting_changed customer_id=%s binding_id=%s actor_id=%s skill_id=%s keep_grippers_on_ready=%s",
+            context.customer_id, binding_id, context.actor_id, skill_id, keep_grippers_on_ready,
+        )
+        return {
+            "binding_id": binding_id,
+            "skill_id": skill_id,
+            "keep_grippers_on_ready": keep_grippers_on_ready,
+            "vla_skill_settings": dict(updated.get("vla_skill_settings") or {}),
+        }
+
     async def put(self, context, binding_id, kind, entries, source_refs, *, base_version=None):
         if "maintainer" not in context.roles:
             raise PermissionError("RESOURCE_WRITE_DENIED")
@@ -338,4 +360,5 @@ class Resources:
         summary = RobotSummary(binding_id, binding["wire_robot_id"], binding["enabled"], connected,
                                binding["isolation_reason"], binding["connection_generation"], tuple(issues))
         return RobotDetail(summary, snapshot, last_report, environment, capability,
-                           self._approval_settings(context, binding))
+                           self._approval_settings(context, binding),
+                           dict(binding.get("vla_skill_settings") or {}))

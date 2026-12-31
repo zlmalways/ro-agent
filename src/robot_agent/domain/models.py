@@ -375,3 +375,4 @@ class RobotDetail:
     environment: Mapping[str, Any] | None
     capability: Mapping[str, Any] | None
     approval_settings: RobotApprovalSettings | None = None
+    vla_skill_settings: Mapping[str, Any] = field(default_factory=dict)
