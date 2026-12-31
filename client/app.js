@@ -55,7 +55,7 @@ let fleetStream = null, fleetReconnect = null;
 const fleetButtons = new Map();
 let fleetDetailKey = null;
 let fleetApprovalSaving = false, fleetApprovalMinVersion = 0, fleetApprovalFeedback = '';
-let fleetSkillSaving = false, fleetSkillFeedback = '';
+let fleetSkillSaving = false, fleetSkillFeedback = '', fleetSkillFilter = 'all', fleetSkillQuery = '';
 let returnPage = 'home';
 let lookupRequest = 0;
 const stopRequests = new Map();
@@ -632,6 +632,9 @@ function resetIdentity() {
   fleetApprovalFeedback = '';
   fleetSkillSaving = false;
   fleetSkillFeedback = '';
+  fleetSkillFilter = 'all';
+  fleetSkillQuery = '';
+  if ($('robot-vla-skills-dialog')?.open) $('robot-vla-skills-dialog').close();
   renderRobotApproval();
   renderRobotVlaSkills();
   $('robot-list').replaceChildren();
@@ -696,11 +699,13 @@ function renderRobotApproval() {
   const detail = selectedFleetDetail();
   const settings = detail?.approval_settings;
   $('robot-approval').hidden = page !== 'robots' || !detail;
+  $('robot-setting-tiles').hidden = page !== 'robots' || !detail;
   $('robot-approval-target').textContent = detail ? detail.robot.wire_robot_id + ' · ' + detail.robot.binding_id : '';
   const known = !fleetError && typeof settings?.enabled === 'boolean' && settings.version >= fleetApprovalMinVersion;
   $('robot-approval-toggle').setAttribute('aria-checked', String(settings?.enabled === true));
   $('robot-approval-toggle').disabled = !known || !settings.can_edit || fleetApprovalSaving;
-  $('robot-approval-state').textContent = fleetApprovalSaving ? '正在保存…' : !known ? '尚未确认' : settings.enabled ? '已开启' : '已关闭';
+  $('robot-approval-state').textContent = fleetApprovalSaving ? '正在保存…' : !known ? '尚未确认' : settings.enabled ? '已开启' : '需批准';
+  $('robot-approval-state').classList.toggle('active', known && settings.enabled === true);
   $('robot-approval-effect').textContent = !known ? '请读取最新设置后再操作。' : settings.enabled ?
     '新计划通过检查后自动执行，无需逐次批准。' : '计划生成后，需要人工批准才会执行。';
   $('robot-approval-feedback').textContent = fleetApprovalFeedback || (known && !settings.can_edit ? '当前账号没有审批权限，无法修改此设置。' : '');
@@ -745,62 +750,135 @@ $('robot-approval-toggle').onclick = async () => {
 function renderRobotVlaSkills() {
   const detail = selectedFleetDetail();
   const entries = Object.entries(detail?.capability?.entries || {});
-  const section = $('robot-vla-skills');
-  if (!section) return;
-  section.hidden = page !== 'robots' || !detail || !entries.length;
-  const list = $('robot-vla-skills-list');
-  const feedback = $('robot-vla-skills-feedback');
-  if (section.hidden) {
-    list?.replaceChildren();
-    if (feedback) feedback.textContent = '';
+  const tile = $('robot-vla-skills');
+  const dialog = $('robot-vla-skills-dialog');
+  if (!tile) return;
+  const visible = page === 'robots' && Boolean(detail) && entries.length > 0;
+  tile.hidden = !visible;
+  if (!visible) {
+    if (dialog?.open) dialog.close();
+    $('robot-vla-skills-chips')?.replaceChildren();
+    $('robot-vla-skills-list')?.replaceChildren();
     return;
   }
   const settings = detail.vla_skill_settings || {};
-  const bindingId = detail.robot.binding_id;
-  list.replaceChildren();
-  for (const [skillId, label] of entries) {
-    const enabled = settings?.[skillId]?.keep_grippers_on_ready === true;
-    const row = node('div', '', 'robot-approval-row');
-    const copy = node('div', '', 'robot-approval-copy');
-    copy.append(node('strong', label), node('p', skillId, 'hint'));
-    const control = node('div', '', 'robot-approval-control');
-    const stateText = node('span', fleetSkillSaving ? '正在保存…' : enabled ? '保持夹爪' : '默认重置');
-    const toggle = node('button', '', 'robot-approval-switch');
-    toggle.type = 'button';
-    toggle.setAttribute('role', 'switch');
-    toggle.setAttribute('aria-checked', String(enabled));
-    toggle.setAttribute('aria-label', label + '回 ready 保持夹爪');
-    toggle.disabled = Boolean(fleetError || fleetSkillSaving);
-    toggle.append(node('span', ''));
-    toggle.onclick = async () => {
-      if (fleetError || fleetSkillSaving) return;
-      const epoch = identityEpoch;
-      fleetSkillSaving = true;
-      fleetSkillFeedback = '';
-      renderRobotVlaSkills();
-      try {
-        const updated = await api(
-          '/robots/' + encodeURIComponent(bindingId) + '/vla-skills/' + encodeURIComponent(skillId) + '/settings',
-          {method: 'PUT', headers: {'Content-Type': 'application/json'},
-           body: JSON.stringify({keep_grippers_on_ready: !enabled})});
-        if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
-        detail.vla_skill_settings = updated.vla_skill_settings || {};
-        fleetSkillFeedback = '已保存：「' + label + '」回 ready 时' + (updated.keep_grippers_on_ready ? '保持夹爪。' : '恢复默认重置。');
-      } catch (error) {
-        if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
-        fleetSkillFeedback = error.status === 403 ? '当前账号没有修改技能设置的权限。' : '保存失败：' + error.message;
-      } finally {
-        if (epoch === identityEpoch) {
-          fleetSkillSaving = false;
-          renderRobotVlaSkills();
-        }
-      }
-    };
-    control.append(stateText, toggle);
-    row.append(copy, control);
-    list.append(row);
+  const enabledEntries = entries.filter(([skillId]) => settings?.[skillId]?.keep_grippers_on_ready === true);
+  const badge = $('robot-vla-skills-badge');
+  badge.textContent = enabledEntries.length
+    ? '已开启 ' + enabledEntries.length + ' / ' + entries.length
+    : '默认重置 · 0 / ' + entries.length;
+  badge.classList.toggle('active', enabledEntries.length > 0);
+
+  const chips = $('robot-vla-skills-chips');
+  chips.replaceChildren();
+  if (!enabledEntries.length) {
+    chips.append(node('span', '所有技能按默认姿态重置夹爪，点击可单独开启', 'chip muted'));
+  } else {
+    for (const [, label] of enabledEntries.slice(0, 3)) {
+      chips.append(node('span', label, 'chip'));
+    }
+    if (enabledEntries.length > 3) {
+      chips.append(node('span', '+' + (enabledEntries.length - 3), 'chip'));
+    }
   }
-  feedback.textContent = fleetSkillFeedback;
+
+  $('robot-vla-skills-dialog-title').textContent = '回 ready 夹爪保持 · ' + detail.robot.binding_id;
+  $('robot-vla-skills-filter-all').textContent = '全部 (' + entries.length + ')';
+  $('robot-vla-skills-filter-on').textContent = '已开启 (' + enabledEntries.length + ')';
+  $('robot-vla-skills-filter-all').setAttribute('aria-pressed', String(fleetSkillFilter === 'all'));
+  $('robot-vla-skills-filter-on').setAttribute('aria-pressed', String(fleetSkillFilter === 'on'));
+  if ($('robot-vla-skills-search').value !== fleetSkillQuery) {
+    $('robot-vla-skills-search').value = fleetSkillQuery;
+  }
+
+  const list = $('robot-vla-skills-list');
+  const feedback = $('robot-vla-skills-feedback');
+  const bindingId = detail.robot.binding_id;
+  const q = fleetSkillQuery.trim().toLowerCase();
+  const filtered = entries.filter(([skillId, label]) => {
+    const isOn = settings?.[skillId]?.keep_grippers_on_ready === true;
+    if (fleetSkillFilter === 'on' && !isOn) return false;
+    if (!q) return true;
+    return label.toLowerCase().includes(q) || skillId.toLowerCase().includes(q);
+  });
+
+  list.replaceChildren();
+  if (!filtered.length) {
+    list.append(node('div', fleetSkillFilter === 'on' ? '当前没有开启夹爪保持的技能。' : '没有匹配的技能。', 'dlg-empty'));
+  } else {
+    for (const [skillId, label] of filtered) {
+      const enabled = settings?.[skillId]?.keep_grippers_on_ready === true;
+      const row = node('div', '', 'skill-row');
+      const copy = node('div', '', 'skill-copy');
+      copy.append(node('div', label, 'skill-name'), node('div', skillId, 'skill-id'));
+      const ctrl = node('div', '', 'skill-ctrl');
+      const pill = node('span', fleetSkillSaving ? '保存中…' : enabled ? '保持夹爪' : '默认重置',
+        'state-pill' + (enabled && !fleetSkillSaving ? ' on' : ''));
+      const toggle = node('button', '', 'robot-approval-switch');
+      toggle.type = 'button';
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-checked', String(enabled));
+      toggle.setAttribute('aria-label', label + '回 ready 保持夹爪');
+      toggle.disabled = Boolean(fleetError || fleetSkillSaving);
+      toggle.append(node('span', ''));
+      toggle.onclick = async () => {
+        if (fleetError || fleetSkillSaving) return;
+        const epoch = identityEpoch;
+        fleetSkillSaving = true;
+        fleetSkillFeedback = '正在保存…';
+        renderRobotVlaSkills();
+        try {
+          const updated = await api(
+            '/robots/' + encodeURIComponent(bindingId) + '/vla-skills/' + encodeURIComponent(skillId) + '/settings',
+            {method: 'PUT', headers: {'Content-Type': 'application/json'},
+             body: JSON.stringify({keep_grippers_on_ready: !enabled})});
+          if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+          detail.vla_skill_settings = updated.vla_skill_settings || {};
+          fleetSkillFeedback = '已保存：「' + label + '」回 ready 时' + (updated.keep_grippers_on_ready ? '保持夹爪。' : '恢复默认重置。');
+        } catch (error) {
+          if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
+          fleetSkillFeedback = error.status === 403 ? '当前账号没有修改技能设置的权限。' : '保存失败：' + error.message;
+        } finally {
+          if (epoch === identityEpoch) {
+            fleetSkillSaving = false;
+            renderRobotVlaSkills();
+          }
+        }
+      };
+      ctrl.append(pill, toggle);
+      row.append(copy, ctrl);
+      list.append(row);
+    }
+  }
+  feedback.textContent = fleetSkillFeedback || '点击开关立即保存';
+}
+
+{
+  const tile = $('robot-vla-skills');
+  const dialog = $('robot-vla-skills-dialog');
+  const openDialog = () => {
+    if (!tile || tile.hidden || !dialog) return;
+    renderRobotVlaSkills();
+    if (!dialog.open) dialog.showModal();
+  };
+  if (tile) {
+    tile.onclick = openDialog;
+    tile.onkeydown = event => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDialog(); }
+    };
+  }
+  if ($('robot-vla-skills-close')) $('robot-vla-skills-close').onclick = () => dialog.close();
+  if ($('robot-vla-skills-done')) $('robot-vla-skills-done').onclick = () => dialog.close();
+  if (dialog) dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  if ($('robot-vla-skills-search')) {
+    $('robot-vla-skills-search').oninput = event => { fleetSkillQuery = event.target.value; renderRobotVlaSkills(); };
+  }
+  if ($('robot-vla-skills-filter-all')) {
+    $('robot-vla-skills-filter-all').onclick = () => { fleetSkillFilter = 'all'; renderRobotVlaSkills(); };
+  }
+  if ($('robot-vla-skills-filter-on')) {
+    $('robot-vla-skills-filter-on').onclick = () => { fleetSkillFilter = 'on'; renderRobotVlaSkills(); };
+  }
 }
 
 function selectedFleetDetail() {
@@ -898,6 +976,9 @@ function selectFleetRobot(bindingId) {
   fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
   fleetSkillFeedback = '';
+  fleetSkillFilter = 'all';
+  fleetSkillQuery = '';
+  if ($('robot-vla-skills-dialog')?.open) $('robot-vla-skills-dialog').close();
   renderFleet([previous, bindingId]);
   watchFleet();
 }

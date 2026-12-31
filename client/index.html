@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeepLeap · 机器人控制台</title>
-  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=robot-failure-2">
+  <link rel="icon" href="/client/deepleap-logo.png"><link rel="stylesheet" href="/client/style.css?v=vla-tiles-1">
 </head>
 <body>
   <aside class="rail">
@@ -73,22 +73,45 @@
           <p id="workflow-editor-status" role="status"></p><button id="workflow-save">保存工作流</button>
         </fieldset></form>
       </dialog>
-      <section id="robot-approval" class="robot-approval" aria-labelledby="robot-approval-title" hidden>
-        <div class="robot-approval-row">
-          <div class="robot-approval-copy"><h3 id="robot-approval-title">免审批执行</h3><p id="robot-approval-target" class="hint"></p></div>
-          <div class="robot-approval-control"><span id="robot-approval-state">尚未读取</span><button id="robot-approval-toggle" type="button" class="robot-approval-switch" role="switch" aria-checked="false" aria-labelledby="robot-approval-title" aria-describedby="robot-approval-target robot-approval-effect robot-approval-feedback" disabled><span aria-hidden="true"></span></button></div>
+      <div id="robot-setting-tiles" class="robot-tiles" hidden>
+        <section id="robot-approval" class="setting-tile" aria-labelledby="robot-approval-title" hidden>
+          <div class="tile-head">
+            <div class="tile-title"><h3 id="robot-approval-title">免审批执行</h3><span id="robot-approval-state" class="tile-badge">尚未读取</span></div>
+            <button id="robot-approval-toggle" type="button" class="robot-approval-switch" role="switch" aria-checked="false" aria-labelledby="robot-approval-title" aria-describedby="robot-approval-target robot-approval-effect robot-approval-feedback" disabled><span aria-hidden="true"></span></button>
+          </div>
+          <p id="robot-approval-target" class="tile-sub" hidden></p>
+          <p id="robot-approval-effect" class="tile-sub">计划生成后，需要人工批准才会执行。</p>
+          <p id="robot-approval-feedback" class="tile-sub" role="status" aria-live="polite"></p>
+        </section>
+        <section id="robot-vla-skills" class="setting-tile clickable" role="button" tabindex="0" aria-haspopup="dialog" aria-labelledby="robot-vla-skills-title" hidden>
+          <div class="tile-head">
+            <div class="tile-title"><h3 id="robot-vla-skills-title">回 ready 夹爪保持</h3><span id="robot-vla-skills-badge" class="tile-badge">默认重置</span></div>
+            <span class="tile-link">配置 ›</span>
+          </div>
+          <div id="robot-vla-skills-chips" class="chip-row"></div>
+        </section>
+      </div>
+      <dialog id="robot-vla-skills-dialog" class="vla-skills-dialog" aria-labelledby="robot-vla-skills-dialog-title">
+        <div class="dlg-head">
+          <div>
+            <h2 id="robot-vla-skills-dialog-title">回 ready 夹爪保持</h2>
+            <p class="hint">开启后，执行该技能回 ready 及等待首段动作期间保持当前夹爪闭合程度，直到模型输出首段动作再接管。</p>
+          </div>
+          <button id="robot-vla-skills-close" type="button" class="quiet">关闭</button>
         </div>
-        <p id="robot-approval-effect">计划生成后，需要人工批准才会执行。</p>
-        <p class="hint robot-approval-note">只影响新生成的计划；已有计划按生成时的审批规则继续，等待批准的旧计划仍需批准。开启后仍会检查计划、操作权限和机器人状态。</p>
-        <p id="robot-approval-feedback" class="hint" role="status" aria-live="polite"></p>
-      </section>
-      <section id="robot-vla-skills" class="robot-approval" aria-labelledby="robot-vla-skills-title" hidden>
-        <div class="robot-approval-row">
-          <div class="robot-approval-copy"><h3 id="robot-vla-skills-title">VLA 技能夹爪设置</h3><p class="hint">开启后，执行该技能回 ready 阶段保持当前夹爪闭合程度，直到模型输出首段动作再接管。</p></div>
+        <div class="dlg-tools">
+          <input id="robot-vla-skills-search" class="dlg-search" type="search" placeholder="搜索技能中文名或 skill_id…">
+          <div class="seg" role="group" aria-label="筛选技能">
+            <button id="robot-vla-skills-filter-all" type="button" aria-pressed="true">全部</button>
+            <button id="robot-vla-skills-filter-on" type="button" aria-pressed="false">已开启</button>
+          </div>
         </div>
-        <div id="robot-vla-skills-list"></div>
-        <p id="robot-vla-skills-feedback" class="hint" role="status" aria-live="polite"></p>
-      </section>
+        <div id="robot-vla-skills-list" class="dlg-list"></div>
+        <div class="dlg-foot">
+          <span id="robot-vla-skills-feedback" role="status" aria-live="polite">点击开关立即保存</span>
+          <button id="robot-vla-skills-done" type="button">完成</button>
+        </div>
+      </dialog>
       <p id="robot-status" role="status">请先设置访问凭据。</p><dl id="robot-fields"></dl></div></section>
     <section id="settings" hidden><form id="settings-form" class="card"><h2>连接工作台</h2>
       <label>访问凭据<input id="credential" type="password" autocomplete="off" spellcheck="false"></label>
@@ -136,5 +159,5 @@
   <p id="task-alert" class="task-notification" role="status" aria-live="polite"></p>
   <script src="/client/task-history.js?v=global-history-1" defer></script>
   <script src="/client/workflows.js?v=nav-motion-1" defer></script>
-  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=last-action-1" defer></script><script src="/client/app.js?v=vla-gripper-1" defer></script>
+  <script src="/client/audio.js" defer></script><script src="/client/home.js?v=last-action-1" defer></script><script src="/client/app.js?v=vla-tiles-1" defer></script>
 </body></html>
