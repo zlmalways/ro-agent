@@ -52,6 +52,8 @@ def is_storage_connection_error(exc):
     the current operation.  They must not take the whole scheduler offline.
     PostgreSQL connection failures use SQLSTATE class 08.
     """
+    if isinstance(exc, PermissionError):
+        return False
     if isinstance(exc, (OSError, asyncpg.InterfaceError, asyncpg.InternalClientError)):
         return True
     if not isinstance(exc, asyncpg.PostgresError):
@@ -587,7 +589,8 @@ class TaskTransaction:
             raise NotFoundError("object not found")
         # Authorize and lock the row before using the connection's current execution.
         if (live_task is not None and live_task.task_id == task_id and live_task.customer_id == row["customer_id"]
-                and live_task.version == row["version"] and live_task.plan.plan_id == row["active_plan_id"]):
+                and live_task.version == row["version"]
+                and (live_task.plan.plan_id if live_task.plan else None) == row["active_plan_id"]):
             self.loaded_versions[task_id] = row["version"]
             return live_task
         plan, snapshot = None, None
@@ -1022,6 +1025,14 @@ class SystemTaskTransaction(TaskTransaction):
             WHERE customer_id=$3 AND binding_id=$4""", reason, evidence_id, binding["customer_id"], binding["binding_id"])
 
         self.fleet_changes.add((binding["customer_id"], binding["binding_id"]))
+
+    async def clear_evidence_conflict_isolation(self, binding):
+        changed = await self.connection.execute("""UPDATE ra_robot_bindings
+            SET isolation_reason='', version=version+1
+            WHERE customer_id=$1 AND binding_id=$2 AND isolation_reason='EVIDENCE_CONFLICT'""",
+            binding["customer_id"], binding["binding_id"])
+        if changed != "UPDATE 0":
+            self.fleet_changes.add((binding["customer_id"], binding["binding_id"]))
 
     async def has_inflight_command(self, binding, command_id):
         # A disconnected task may be cancelled while its command still has an unknown outcome.

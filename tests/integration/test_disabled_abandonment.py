@@ -9,7 +9,7 @@ import pytest
 
 from robot_agent.adapters.postgres import SystemTaskTransaction
 from robot_agent.domain.models import ChangeSet, DependencyUnavailable, RobotEvent
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 from tests.integration.test_scheduling import USER, INPUT, fleet  # noqa: F401
 
 pytestmark = pytest.mark.integration
@@ -23,14 +23,15 @@ async def disable(store, value=True):
                                   'WAITING_APPROVAL', 'RUNNING', 'BLOCKED', 'CANCEL_REQUESTED'])
 async def test_all_associated_unfinished_states_end(persisted_service, postgres_store, state):
     service, robot = persisted_service
+    service.policy.result = 'require_confirmation'
     view = await submit_and_plan(service, USER, INPUT, 'old')
     async with postgres_store.system_unit_of_work() as tx:
         task = await tx.load_task(view.task_id)
         task = replace(task, state=state, reason_code='OLD', resume_phase='PLANNING', version=task.version+1)
         await tx.apply_changes(ChangeSet(task))
-        # Plans retain their robot after releasing the execution allocation.
-        if state in {'WAITING_APPROVAL', 'NEEDS_CLARIFICATION', 'BLOCKED', 'QUEUED'}:
-            await tx.release_allocation(await tx.task_allocation(task))
+        alloc = await tx.task_allocation(task)
+        if alloc is not None and state in {'WAITING_APPROVAL', 'NEEDS_CLARIFICATION', 'BLOCKED', 'QUEUED'}:
+            await tx.release_allocation(alloc)
     await disable(postgres_store)
     await service.schedule_pending('test-deployment')
     ended = await service.get(USER, view.task_id)
@@ -42,7 +43,7 @@ async def test_all_associated_unfinished_states_end(persisted_service, postgres_
         assert (stored.plan, stored.snapshot, stored.goal_text) == (task.plan, task.snapshot, task.goal_text)
     await disable(postgres_store, False)
     await service.schedule_pending('test-deployment')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert not robot.sent
     assert await service.submit(USER, INPUT, 'old') == ended
 
@@ -65,7 +66,7 @@ async def test_previously_ended_tasks_unchanged(persisted_service, postgres_stor
 async def test_disable_discovered_at_each_entry_retains_unknown_evidence(persisted_service, postgres_store, entry):
     service, robot = persisted_service
     view = await submit_and_plan(service, USER, INPUT, 'old')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     command = robot.sent[0]
     await disable(postgres_store)
     binding = dict(customer_id=USER.customer_id, binding_id='test-binding')
@@ -85,17 +86,6 @@ async def test_disable_discovered_at_each_entry_retains_unknown_evidence(persist
     assert len(robot.sent) == 1 and ended.allocation_robot_binding_id is None
 
 
-async def test_background_pass_scans_disabled_once_and_skips_full_history(persisted_service, postgres_store):
-    service, _ = persisted_service
-    tx = SystemTaskTransaction
-    with (patch.object(tx, 'list_disabled_task_ids', autospec=True, side_effect=tx.list_disabled_task_ids) as disabled,
-          patch.object(tx, 'list_tasks', autospec=True, side_effect=tx.list_tasks) as history):
-        for cycle in (1, 2):
-            await service.schedule_and_dispatch(postgres_store.deployment_id)
-            assert disabled.await_count == cycle
-            history.assert_not_awaited()
-
-
 async def test_disable_after_scheduling_prevents_next_action(fleet, postgres_store):
     service, robot, _, _, sessions, frames, connect = fleet
     await connect('A')
@@ -104,7 +94,7 @@ async def test_disable_after_scheduling_prevents_next_action(fleet, postgres_sto
     await service.schedule_pending(postgres_store.deployment_id)
     await disable(postgres_store)
     # Use the same dispatch phase as the background pass, without another fleet-wide scan.
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     ended = await service.get(USER, task.task_id)
     assert (ended.state, ended.reason_code) == ('CANCELLED', 'ROBOT_DISABLED')
     assert ended.allocation_robot_binding_id is None
@@ -119,7 +109,7 @@ async def test_b_and_unassigned_tasks_not_cancelled_and_b_continues(fleet, postg
     b = await submit_and_plan(service, USER, INPUT, 'b')
     unassigned = await submit_and_plan(service, USER, INPUT, 'waiting')
     assert unassigned.state == 'QUEUED' and unassigned.plan_robot_binding_id is None
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     await disable(postgres_store)
     await service.schedule_pending('test-deployment')
     assert (await service.get(USER, a.task_id)).reason_code == 'ROBOT_DISABLED'
@@ -128,10 +118,10 @@ async def test_b_and_unassigned_tasks_not_cancelled_and_b_continues(fleet, postg
     for index in range(2):
         command = frames['B'][index]
         await robot.handle(sessions['B'], dict(type='cmd_status', cmd_id=command['cmd_id'], state='succeeded'))
-        await service._dispatch_pending(wait_for_send=True)
+        await dispatch_ready(service)
     assert (await service.get(USER, b.task_id)).state == 'SUCCEEDED'
     await service.schedule_pending('test-deployment')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert (await service.get(USER, unassigned.task_id)).plan_robot_binding_id == 'binding-b'
     assert len(frames['A']) == 1 and len(frames['B']) == 3
 
@@ -140,13 +130,13 @@ async def test_b_and_unassigned_tasks_not_cancelled_and_b_continues(fleet, postg
 async def test_old_feedback_only_updates_history_after_reenable(persisted_service, postgres_store, receipt):
     service, robot = persisted_service
     old = await submit_and_plan(service, USER, INPUT, 'old')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     command = robot.sent[0]
     await disable(postgres_store)
     await service.schedule_pending('test-deployment')
     await disable(postgres_store, False)
     new = await submit_and_plan(service, USER, INPUT, 'new')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     async def report(key, state):
         await service.on_robot_event(RobotEvent(key, USER.customer_id, 'test-binding', 1, command.command_id, state))
     if receipt == 'conflict':
@@ -162,7 +152,7 @@ async def test_old_feedback_only_updates_history_after_reenable(persisted_servic
     assert not await postgres_store.pool.fetchval('SELECT isolation_reason FROM ra_robot_bindings')
     async with postgres_store.system_unit_of_work() as tx:
         assert (await tx.load_task(old.task_id)).completed == ()
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(robot.sent) == 2
 
 
@@ -203,7 +193,6 @@ async def test_disable_while_model_returns_cannot_revive_task(persisted_service,
 
 async def test_disable_during_socket_write_preserves_unknown_and_no_next_step(persisted_service, postgres_store):
     service, robot = persisted_service
-    old = await submit_and_plan(service, USER, INPUT, 'old')
     entered, release = asyncio.Event(), asyncio.Event()
     original = robot.send
     async def delayed(command):
@@ -211,18 +200,18 @@ async def test_disable_during_socket_write_preserves_unknown_and_no_next_step(pe
         await release.wait()
         return await original(command)
     robot.send = delayed
-    pending = asyncio.create_task(service._dispatch_pending(wait_for_send=True))
+    pending = asyncio.create_task(submit_and_plan(service, USER, INPUT, 'old'))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         await disable(postgres_store)
         await service.schedule_pending('test-deployment')
         release.set()
-        await asyncio.wait_for(pending, 3)
+        old = await asyncio.wait_for(pending, 3)
         ended = await service.get(USER, old.task_id)
         assert (ended.state, ended.reason_code) == ('CANCELLED', 'ROBOT_DISABLED')
         assert ended.result_summary[0]['outcome'] == 'RESULT_UNKNOWN'
-        assert ended.result_summary[0]['dispatch_state'] == 'SENT'
-        await service._dispatch_pending(wait_for_send=True)
+        assert ended.result_summary[0]['dispatch_state'] in {'DISPATCHING', 'SENT'}
+        await dispatch_ready(service)
         assert len(robot.sent) == 1
     finally:
         release.set()

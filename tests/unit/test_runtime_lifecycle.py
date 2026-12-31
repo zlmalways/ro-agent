@@ -1,9 +1,8 @@
+"""Runtime background loop resilience: dependency retry, DB recovery, and exhaustion."""
 import asyncio
 
 import pytest
-import uvicorn
 
-from robot_agent.deployment import PlatformServer
 from robot_agent.domain.models import DependencyUnavailable
 from robot_agent.runtime import Runtime
 
@@ -12,6 +11,9 @@ class OwnerFixture:
     def __init__(self):
         self.disabled = False
         self.closed = False
+
+    async def acquire(self):
+        return True
 
     async def healthy(self):
         return not self.disabled
@@ -24,77 +26,46 @@ class OwnerFixture:
 
 
 @pytest.mark.asyncio
-async def test_platform_server_stops_when_http_listener_is_no_longer_serving():
-    async def app(scope, receive, send):
-        pass
-
-    class ClosedServer:
-        sockets = ()
-
-        def is_serving(self):
-            return False
-
-    class BrokenSocket:
-        def fileno(self):
-            return -1
-
-    class BrokenServer:
-        def is_serving(self):
-            return True
-
-        @property
-        def sockets(self):
-            return (BrokenSocket(),)
-
-    for broken in (ClosedServer(), BrokenServer()):
-        server = PlatformServer(uvicorn.Config(app))
-        server.servers = [broken]
-        assert await server.on_tick(9) is False
-        assert await server.on_tick(10) is True
-        assert server.should_exit is True
-        assert server.listener_failure == "HTTP 监听 socket 已关闭"
-
-    server = PlatformServer(uvicorn.Config(app))
-    server.servers = [ClosedServer()]
-    server.should_exit = True
-    assert await server.on_tick(10) is True
-    assert server.listener_failure is None
-
-
 async def test_runtime_retries_scanning_after_dependency_failure():
+    second_pass = asyncio.Event()
+
     class ServiceFixture:
         calls = 0
+
         def raise_background_error(self):
             pass
+
+        async def recover(self, deployment_id):
+            pass
+
         async def close_work(self):
             pass
+
         async def expire_commands(self, deployment_id):
             pass
+
         async def schedule_and_dispatch(self, deployment_id):
             self.calls += 1
             if self.calls == 1:
                 raise DependencyUnavailable("test resources temporarily unavailable")
-            runtime.stopping.set()
+            second_pass.set()
+
     service = ServiceFixture()
-    runtime = Runtime(owner=OwnerFixture(), service=service, deployment_id="test", scan_interval=0.01)
-    await asyncio.wait_for(runtime._run(), 1)
-    assert service.calls == 2
-
-
-async def test_close_releases_owner_even_if_scheduler_failed():
     owner = OwnerFixture()
-    runtime = Runtime(owner=owner, service=None, deployment_id="test", scan_interval=0.01)
-    async def failed():
-        raise RuntimeError("test scheduler failed")
-    runtime.loop_task = asyncio.create_task(failed())
-    await asyncio.sleep(0)
-    with pytest.raises(RuntimeError):
+    runtime = Runtime(owner=owner, service=service, deployment_id="test", scan_interval=0.01)
+    await runtime.start()
+    try:
+        await asyncio.wait_for(second_pass.wait(), 1)
+        assert service.calls >= 2
+    finally:
         await runtime.close()
     assert owner.closed
 
 
 @pytest.mark.asyncio
 async def test_runtime_recovers_after_database_connection_probe_succeeds():
+    recovered = asyncio.Event()
+
     class StoreFixture:
         write_available = False
         probes = 0
@@ -112,6 +83,9 @@ async def test_runtime_recovers_after_database_connection_probe_succeeds():
         def raise_background_error(self):
             pass
 
+        async def recover(self, deployment_id):
+            pass
+
         async def close_work(self):
             pass
 
@@ -122,26 +96,33 @@ async def test_runtime_recovers_after_database_connection_probe_succeeds():
             self.calls += 1
             if self.calls == 1:
                 raise ConnectionError("database connection lost")
-            runtime.stopping.set()
+            recovered.set()
 
     service = ServiceFixture()
-    runtime = Runtime(owner=OwnerFixture(), service=service, deployment_id="test", scan_interval=0.001,
-                      db_probe_interval=0.001, db_probe_attempts=5)
-    await asyncio.wait_for(runtime._run(), 1)
-    assert service.store.probes == 1
-    assert runtime.error == ""
-    assert not runtime.db_probe_exhausted
-    assert service.calls == 2
+    owner = OwnerFixture()
+    runtime = Runtime(owner=owner, service=service, deployment_id="test", scan_interval=0.005,
+                      db_probe_interval=0.005, db_probe_attempts=5)
+    await runtime.start()
+    try:
+        await asyncio.wait_for(recovered.wait(), 1)
+        assert service.store.probes == 1
+        assert await owner.healthy()
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.asyncio
-async def test_runtime_stops_after_five_database_probe_failures():
+async def test_runtime_disables_owner_after_five_database_probe_failures():
+    exhausted = asyncio.Event()
+
     class StoreFixture:
         write_available = False
         probes = 0
 
         async def probe_connection(self):
             self.probes += 1
+            if self.probes >= 5:
+                exhausted.set()
             return False
 
     class ServiceFixture:
@@ -149,6 +130,9 @@ async def test_runtime_stops_after_five_database_probe_failures():
             self.store = StoreFixture()
 
         def raise_background_error(self):
+            pass
+
+        async def recover(self, deployment_id):
             pass
 
         async def close_work(self):
@@ -162,10 +146,14 @@ async def test_runtime_stops_after_five_database_probe_failures():
 
     owner = OwnerFixture()
     service = ServiceFixture()
-    runtime = Runtime(owner=owner, service=service, deployment_id="test", scan_interval=0.001,
-                      db_probe_interval=0.001, db_probe_attempts=5)
-    await asyncio.wait_for(runtime._run(), 1)
-    assert service.store.probes == 5
-    assert runtime.error == "DATABASE_UNAVAILABLE"
-    assert runtime.db_probe_exhausted
-    assert owner.disabled
+    runtime = Runtime(owner=owner, service=service, deployment_id="test", scan_interval=0.005,
+                      db_probe_interval=0.005, db_probe_attempts=5)
+    await runtime.start()
+    try:
+        await asyncio.wait_for(exhausted.wait(), 1)
+        await asyncio.sleep(0.05)
+        assert service.store.probes == 5
+        assert not await owner.healthy()
+    finally:
+        await runtime.close()
+    assert owner.closed

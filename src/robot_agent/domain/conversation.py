@@ -17,8 +17,8 @@ def conversation_interaction(task, *, has_allocation=False):
         phase = "idle"
     elif task.state in EXECUTION_PAUSE_STATES and not task.advancement_stopped and not task.result_disputed:
         phase = "execution_paused" if task.state == "PAUSED" else "execution_stopping"
-    elif (inflight_commands(task) or task.result_disputed
-          or task.reason_code == "UNTRACKED_EXECUTION"):
+    elif (inflight_commands(task)
+          or (task.state not in ENDED and (task.result_disputed or task.reason_code == "UNTRACKED_EXECUTION"))):
         phase = "stopping" if task.cancel_requested else "executing"
     elif task.state in ENDED or task.advancement_stopped:
         phase = "idle"

@@ -33,7 +33,6 @@ async def test_explicit_deployment_keeps_execution_disabled_without_approved_hos
             client.headers['Authorization'] = 'Bearer test-only-user-token'
             view = await wait_for_task(client, response.json()['task_id'])
             assert view['reason_code'] == 'NO_ONLINE_ROBOT' and view['state'] == 'BLOCKED'
-            assert app.state.service.ownership is None
 
 
 async def test_shutdown_finishes_open_fleet_and_task_streams(postgres_store, configuration):

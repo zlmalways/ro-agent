@@ -934,6 +934,7 @@ function navigate() {
   $('page-title').textContent = pages[page] || '任务对话';
   renderRobotApproval();
   $('notice').textContent = '';
+  platformHealthMessage = '';
   conversation(page === 'chat', false);
   updateControls();
   if (page === 'home' && credential) board.load();
@@ -1354,12 +1355,13 @@ async function write(path, payload, audioFile, fromBoard = false) {
     if (page === 'home') board.load();
   } catch (error) {
     if (operation) saveActionAttempt(operation.key, error.status >= 400 && error.status < 500 ? 'rejected' : 'unknown', requestErrorReason(error));
+    if (epoch === identityEpoch && attempt && submission === attempt && error.status >= 400 && error.status < 500) {
+      submission = null;
+      pendingWrite = null;
+      if (ticket === selection || attempt.ticket === selection) renderConversation(attempt.previousTask);
+    }
     if (epoch === identityEpoch && (ticket === selection || (attempt && attempt.ticket === selection))) {
-      if (attempt && error.status >= 400 && error.status < 500) {
-        submission = null;
-        pendingWrite = null;
-        renderConversation(attempt.previousTask);
-      } else if (attempt) {
+      if (attempt && !(error.status >= 400 && error.status < 500)) {
         attempt.unconfirmed = true;
         renderPending();
       }
@@ -1468,6 +1470,7 @@ async function stopTask(task) {
     observe(view);
     if (currentTask?.task_id === id) $('error').textContent = '';
     $('notice').textContent = '';
+  platformHealthMessage = '';
     if (page === 'home') board.load();
   } catch (error) {
     if (epoch === identityEpoch) {
@@ -1652,7 +1655,7 @@ $('record').onclick = async () => {
       $('record').textContent = '开始录音';
       $('record-status').textContent = '';
     }
-    if (ticket === micRequest) $('record').disabled = false;
+    if (ticket === micRequest) updateControls();
   }
 };
 document.addEventListener('keydown', event => {

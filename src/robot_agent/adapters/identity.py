@@ -6,9 +6,10 @@ from robot_agent.domain.models import DependencyUnavailable, TrustedContext
 
 
 class ConfiguredIdentity:
-    def __init__(self, *, users, robots):
+    def __init__(self, *, users, robots, known_robot_bindings=None):
         self.users = users
         self.robots = robots
+        self.known_robot_bindings = set(known_robot_bindings or ())
 
     async def resolve_web(self, token):
         if not self.users:
@@ -22,10 +23,22 @@ class ConfiguredIdentity:
         if not self.robots:
             raise DependencyUnavailable("IDENTITY_UNAVAILABLE")
         record = next((row for secret, row in self.robots.items() if token and compare_digest(secret, token)), None)
-        if record is None or robot_id not in {record["wire_robot_id"], record.get("voice_wire_robot_id")}:
+        if record is None or not robot_id:
             raise PermissionError("UNAUTHENTICATED")
-        return {**record, "channel": "voice" if robot_id == record.get("voice_wire_robot_id") else "command",
+        voice_id = record.get("voice_wire_robot_id")
+        allowed_ids = {record["wire_robot_id"]}
+        if voice_id:
+            allowed_ids.add(voice_id)
+        if robot_id not in allowed_ids:
+            raise PermissionError("UNAUTHENTICATED")
+        return {**record, "channel": "voice" if voice_id and robot_id == voice_id else "command",
                 "wire_robot_id": robot_id}
+
+    def owns_robot(self, customer_id, binding_id):
+        if (customer_id, binding_id) in self.known_robot_bindings:
+            return True
+        return any(row["customer_id"] == customer_id and row["binding_id"] == binding_id
+                   for row in self.robots.values())
 
     def current_actor(self, context):
         if context.actor_kind == "user":

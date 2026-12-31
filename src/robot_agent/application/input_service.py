@@ -24,15 +24,19 @@ class InputService:
         self.asr = asr
         self.max_audio_bytes = max_audio_bytes
 
-    async def transcribe_audio(self, context, audio, content_type, request_key, *, requested_robot_binding_id=None):
+    async def transcribe_audio(self, context, audio, content_type, request_key, *,
+                               requested_robot_binding_id=None, conversation_id=None):
         """Persist and transcribe an input without creating or completing a task."""
         if not audio or len(audio) > self.max_audio_bytes:
             raise PlanError("AUDIO_INVALID")
         if not request_key:
             raise PlanError("IDEMPOTENCY_KEY_REQUIRED")
         header = content_type.encode()
-        if requested_robot_binding_id is not None:
-            header = json.dumps([content_type, requested_robot_binding_id]).encode()
+        if requested_robot_binding_id is not None or conversation_id is not None:
+            parts = [content_type, requested_robot_binding_id]
+            if conversation_id is not None:
+                parts.append(conversation_id)
+            header = json.dumps(parts).encode()
         digest = sha256(header + b"\0" + audio).hexdigest()
         async with self.service.store.unit_of_work(context) as tx:
             existing = await tx.get_input(context, request_key)
@@ -67,9 +71,17 @@ class InputService:
                           elapsed_ms=finished.elapsed_ms(started),
                           status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
                           error_type=type(exc).__name__)
-            if isinstance(exc, (DependencyUnavailable, PlanError)):
+            async def _mark_failed():
                 async with self.service.store.unit_of_work(context) as tx:
                     await tx.fail_input(context, request_key)
+
+            try:
+                if isinstance(exc, asyncio.CancelledError):
+                    await asyncio.shield(_mark_failed())
+                else:
+                    await _mark_failed()
+            except Exception:
+                pass
             raise
         finished = TimePoint.capture()
         asr_ms = finished.elapsed_ms(started)
@@ -87,7 +99,8 @@ class InputService:
             async with self.service.store.unit_of_work(context) as tx:
                 await self.service.require_conversation_control(tx, context, conversation_id)
         transcript = await self.transcribe_audio(context, audio, content_type, request_key,
-                                                 requested_robot_binding_id=requested_robot_binding_id)
+                                                 requested_robot_binding_id=requested_robot_binding_id,
+                                                 conversation_id=conversation_id)
         if transcript.result_task_id is not None:
             async with self.service.store.unit_of_work(context) as tx:
                 task = await tx.load_task(transcript.result_task_id, actor_scope=False)

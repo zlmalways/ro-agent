@@ -42,6 +42,12 @@
 - 宣布完成前，核对本次改动和临时标记，搜索相关模块名、配置名及全部调用处，确认没有残留引用、启动失败风险或仍生效的临时开关。按实际影响验证清理后的正式链路；真实依赖不可用时明确标注未验证，不得用模拟结果代替。完成汇报必须写明已清理内容、获准保留项和未验证项。
 - 发现历史遗留临时代码时，直接报告其位置、当前调用和启用情况，以及注释约定的清理条件；不能用来源不明或时间久远替代结论。清理范围按当次用户批准执行。
 
+### Windows 测试与后台命令防卡死规范（2026-12-30 确认）
+
+- **禁止在 PowerShell 中用 `pg_ctl ... start | Out-Null` 或 `Start-Process pg_ctl ... -Wait` 启动测试数据库**：Windows 下 `pg_ctl start` 拉起的 `postgres.exe` 子进程会继承父进程的管道/句柄，导致管道或 `-Wait` 无限阻塞，任务一直处于 `running` 且日志为空，后续 `pytest` 永远不会执行。
+- **正确做法（隔离测试库跑 pytest）**：用 Python `subprocess.Popen([postgres.exe, "-D", pgdata], stdout=logf, stderr=logf)` 直接拉起测试数据库，轮询 `127.0.0.1:55441` 就绪后运行 `pytest`（传入 `RO_AGENT_TEST_DSN`），并在 `finally` 中调用 `pg_ctl stop -m fast` + `proc.wait()` 干净收尾。
+- **后台命令必须设超时提醒**：任何预期会终止的命令（如测试、检查、迁移）都必须设置合理的 `NotificationTimeoutSeconds`（如 30–60 秒），并且对长输出命令使用无缓冲参数（如 `python -u`），发现日志长期为空或超时立即终止排查，绝不让任务静默挂死。
+
 <a id="requirements"></a>
 
 ## 1 项目目标、已确认要求与适用范围

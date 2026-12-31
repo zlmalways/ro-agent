@@ -49,10 +49,11 @@ async def test_one_message_has_one_timestamp_and_first_report_can_plan(fleet,pos
         assert generation==old_generation
     snapshot=await resources.snapshot(USER,'test-binding')
     assert set(snapshot.waypoints)=={'首次地点'}
+    service.policy.result = 'require_confirmation'
     service.planner.value={'outcome':'plan','steps':[dict(step_id='s1',action='move_to',args={'location':'首次地点'},depends_on=[])]}
     monkeypatch.undo()  # Restore datetime type before ordinary JSON snapshot serialization.
     task=await submit_and_plan(service,USER,INPUT,'first-report')
-    assert task.state=='READY' and task.plan_robot_binding_id=='test-binding'
+    assert task.state=='WAITING_APPROVAL' and task.plan_robot_binding_id=='test-binding'
     assert not frames['A']
 
 

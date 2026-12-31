@@ -158,9 +158,13 @@ class OpenAICompatiblePlanner:
         llm_call_id = None
         result = {}
 
+        audit_started = False
+        audit_finished = False
+
         async def finish_audit(*, status, response_json=None, response_text=None,
                                http_status=None, provider_request_id=None):
-            if llm_call_id is not None:
+            nonlocal audit_finished
+            if llm_call_id is not None and audit_started and not audit_finished:
                 await self.audit_store.finish_llm_call(
                     snapshot.customer_id,
                     llm_call_id,
@@ -170,6 +174,7 @@ class OpenAICompatiblePlanner:
                     http_status=http_status,
                     provider_request_id=provider_request_id,
                 )
+                audit_finished = True
 
         try:
             if self.audit_store is not None:
@@ -185,6 +190,7 @@ class OpenAICompatiblePlanner:
                     endpoint=audit_endpoint,
                     request_json=request,
                 )
+                audit_started = True
 
             try:
                 if self.client is None:
@@ -201,6 +207,11 @@ class OpenAICompatiblePlanner:
                 code = "PLANNER_TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "PLANNER_CONNECTION_FAILED"
                 raise DependencyUnavailable(code, source="planner_call") from exc
 
+            provider_request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
+            if len(response.content) > self.max_response_bytes:
+                result = dict(http_status=response.status_code, provider_request_id=provider_request_id)
+                await finish_audit(status="FAILED", **result)
+                raise DependencyUnavailable("PLANNER_RESPONSE_TOO_LARGE", source="planner_call")
             response_json = None
             response_text = None
             try:
@@ -210,7 +221,6 @@ class OpenAICompatiblePlanner:
             # A JSON null response still needs to be distinguishable from no response.
             if response_json is None and response_text is None:
                 response_text = response.text
-            provider_request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
             if not provider_request_id and isinstance(response_json, dict):
                 body_id = response_json.get("id")
                 if isinstance(body_id, str):
@@ -227,8 +237,6 @@ class OpenAICompatiblePlanner:
                     raise DependencyUnavailable("PLANNER_UNAVAILABLE", source="planner_call")
                 if response.status_code >= 300:
                     raise DependencyUnavailable("PLANNER_PROVIDER_REJECTED", source="planner_call")
-                if len(response.content) > self.max_response_bytes:
-                    raise DependencyUnavailable("PLANNER_RESPONSE_TOO_LARGE", source="planner_call")
                 try:
                     content = (_responses_text(response_json) if relay
                                else response_json["choices"][0]["message"]["content"])
@@ -253,7 +261,7 @@ class OpenAICompatiblePlanner:
             return replace(candidate, model_output=content, llm_call_id=llm_call_id)
 
         except asyncio.CancelledError:
-            if llm_call_id is not None:
+            if llm_call_id is not None and audit_started and not audit_finished:
                 # Keep the short audit write alive if shutdown cancels this work again.
                 cleanup = asyncio.create_task(self.audit_store.cancel_llm_call(
                     snapshot.customer_id, llm_call_id, **result))

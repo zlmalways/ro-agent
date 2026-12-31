@@ -35,7 +35,10 @@ async def submit(request: Request):
         context = await request.app.state.identity.resolve_web(auth[7:])
     except PermissionError:
         raise HTTPException(401, "UNAUTHENTICATED") from None
-    body = await request.json()
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, "INVALID_TASK_INPUT") from None
     if (not isinstance(body, dict) or set(body) - {"text", "requested_robot_binding_id"}
             or not isinstance(body.get("text"), str)):
         raise HTTPException(422, "INVALID_TASK_INPUT")
@@ -254,6 +257,9 @@ async def cancel_task(task_id: str, body: CancelInput, request: Request):
         raise HTTPException(401, "UNAUTHENTICATED")
     try:
         context = await request.app.state.identity.resolve_web(auth[7:])
+    except PermissionError:
+        raise HTTPException(401, "UNAUTHENTICATED") from None
+    try:
         return asdict(await request.app.state.service.cancel(context, task_id, body.expected_version,
                                                               request.headers.get("idempotency-key", ""),
                                                               expected_turn_id=body.expected_turn_id,
@@ -308,6 +314,8 @@ async def decide_task(task_id: str, body: DecisionInput, request: Request):
         raise HTTPException(403, str(exc)) from None
     except ConflictError as exc:
         raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
     except NotFoundError:
         raise HTTPException(404, "NOT_FOUND") from None
 

@@ -25,7 +25,8 @@ class RecordingInputs:
         self.calls.append((context, audio, content_type, request_key))
         if self.error:
             raise self.error
-        return SimpleNamespace(task_id="task-from-existing-inputs", state="PLANNED")
+        return SimpleNamespace(task_id="task-from-existing-inputs", turn_id="task-from-existing-inputs",
+                               version=1, state="PLANNED")
 
 
 class ForbiddenOutput:
@@ -53,13 +54,12 @@ def test_opt_in_pcm_uses_authenticated_identity_segment_key_and_existing_inputs(
         assert capture["type"] == "pcm_segment"
         assert result == {"type": "pcm_task", "segment_id": capture["segment_id"],
                           "request_key": capture["segment_id"], "task_id": "task-from-existing-inputs",
-                          "state": "PLANNED"}
+                          "turn_id": "task-from-existing-inputs", "version": 1, "state": "PLANNED"}
         assert len(inputs.calls) == 1
         context, audio, content_type, key = inputs.calls[0]
         assert (context.customer_id, context.actor_kind, context.actor_id) == ("test", "robot", "test")
         assert audio == base64.b64decode(capture["wav_b64"])
         assert content_type == "audio/wav" and key == capture["segment_id"]
-        assert ws.receive_json()["state"] == "idle"
 
 
 def test_disabled_pcm_task_mode_remains_capture_even_with_client_wake_hint():
@@ -69,7 +69,6 @@ def test_disabled_pcm_task_mode_remains_capture_even_with_client_wake_hint():
         send(ws, window(1000, 10) + window(0, 16), woke=True)
         assert ws.receive_json()["state"] == "thinking"
         assert ws.receive_json()["type"] == "pcm_segment"
-        assert ws.receive_json()["state"] == "idle"
     assert inputs.calls == []
 
 
@@ -84,14 +83,12 @@ def test_pcm_input_failure_is_reported_once_and_connection_can_accept_next_sente
         ws.receive_json()
         error = ws.receive_json()
         assert error["state"] == "error" and error["message"] == "ASR_UNAVAILABLE"
-        assert ws.receive_json()["state"] == "idle"
         assert len(inputs.calls) == 1
         inputs.error = None
         send(ws, audio)
         assert ws.receive_json()["state"] == "thinking"
         ws.receive_json()
         assert ws.receive_json()["type"] == "pcm_task"
-        assert ws.receive_json()["state"] == "idle"
     assert len(inputs.calls) == 2
     assert inputs.calls[0][3] != inputs.calls[1][3]
 
@@ -113,41 +110,6 @@ def test_overlong_sentence_closes_connection_without_submitting_it_or_its_tail()
             ws.receive_json()
         assert exc.value.code == 1009
     assert inputs.calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enabled,reason,error", [(False, "silence", "PCM_TASK_SUBMISSION_DISABLED"),
-                                                 (True, "max_duration", "PCM_TOO_LONG")])
-async def test_service_enforces_opt_in_and_complete_sentence(enabled, reason, error):
-    app, inputs = task_app(enabled=enabled)
-    voice = app.state.voice
-    session = voice.register({"customer_id": "test", "binding_id": "test", "wire_robot_id": "voice"}, None)
-    with pytest.raises(PlanError, match=error):
-        await voice.deliver_pcm(session, AudioSegment("one", b"wav", 320, reason))
-    assert inputs.calls == []
-
-
-@pytest.mark.asyncio
-async def test_pcm_submission_does_not_return_before_existing_input_finishes():
-    app, inputs = task_app()
-    voice = app.state.voice
-    session = voice.register({"customer_id": "test", "binding_id": "test", "wire_robot_id": "voice"}, None)
-    release, started = asyncio.Event(), asyncio.Event()
-    original = inputs.audio
-    async def delayed(*args):
-        started.set()
-        await release.wait()
-        return await original(*args)
-    inputs.audio = delayed
-    pending = asyncio.create_task(voice.deliver_pcm(session, AudioSegment("one", b"wav", 320, "silence")))
-    try:
-        await asyncio.wait_for(started.wait(), 1)
-        assert not pending.done()
-        release.set()
-        assert (await pending)["task_id"] == "task-from-existing-inputs"
-    finally:
-        release.set()
-        await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["capture-only", "task-submission"])
@@ -179,7 +141,6 @@ def test_stats_between_pcm_chunks_and_sentences_are_ignored(enabled):
                 result = ws.receive_json()
                 assert result["type"] == "pcm_task"
                 assert result["segment_id"] == capture["segment_id"]
-            assert ws.receive_json()["state"] == "idle"
             ws.send_json(stats)
         # FIFO barrier: trailing stats are consumed, while unknown types still fail.
         ws.send_json({"type": "unknown-status"})

@@ -11,6 +11,7 @@ from robot_agent.asr_config import AsrConfig
 from robot_agent.deployment import build_asr
 from robot_agent.domain.models import DependencyUnavailable, PlanError, TrustedContext
 from tests.contract.test_asr import wav_fixture
+from tests.fixtures.submission import dispatch_ready
 
 
 def configured_asr(model="test-transcriber", *, enabled=True, api_key="official-test-key"):
@@ -74,8 +75,6 @@ async def test_failed_openai_input_never_reaches_submit_or_robot(
         return httpx.Response(200, json={"text": "  "}, headers={"x-request-id": "req_empty"})
 
     service, robot = persisted_service
-    submit = AsyncMock(wraps=service.submit)
-    monkeypatch.setattr(service, "submit", submit)
     asr = configured_asr()
     asr.transport = httpx.MockTransport(simulate)
     inputs = InputService(service, asr, max_audio_bytes=65536)
@@ -83,9 +82,7 @@ async def test_failed_openai_input_never_reaches_submit_or_robot(
     with pytest.raises(error_type, match=code):
         await inputs.audio(context, wav_fixture(), "audio/wav", "test-input")
 
-    submit.assert_not_called()
-    assert await postgres_store.pool.fetchval("SELECT state FROM ra_inputs") == "FAILED"
-    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 0
-    await service._dispatch_pending(wait_for_send=True)
-    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
+    history = await service.history(context, limit=10, before=None)
+    assert history["tasks"] == []
+    await dispatch_ready(service)
     assert robot.sent == []

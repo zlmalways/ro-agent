@@ -5,7 +5,7 @@ environment="$1"
 shift
 case "$environment" in
     test) runtime_file="$project_dir/test-db/local-runtime.json" ;;
-    formal) runtime_file="$project_dir/config/formal-runtime.local.json" ;;
+    formal) runtime_file="$project_dir/config/prod-runtime.json" ;;
     *) printf '%s\n' '环境必须是 test 或 formal。' >&2; exit 2 ;;
 esac
 check_args=()

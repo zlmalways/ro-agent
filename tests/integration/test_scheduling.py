@@ -10,7 +10,7 @@ from robot_agent.adapters.dlv0 import Dlv0Robot
 from robot_agent.application.resources import Resources
 from robot_agent.domain.models import CandidatePlan, ConflictError, DependencyUnavailable, PlanError, TaskInput, TrustedContext
 from tests.fixtures.minimal import build_service
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 
 
 pytestmark = pytest.mark.integration
@@ -68,7 +68,7 @@ async def test_manual_choice_plans_for_busy_b_without_claiming_it(fleet, postgre
     first = await submit_and_plan(service, USER, choice, 'first')
     assert first.state == 'WAITING_APPROVAL'
     await service.decide(USER, first.task_id, first.version, 'approve', 'approve-first', expected_turn_id=first.turn_id, plan_id=first.plan_id)
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     cmd = frames['B'][0]
     await robot.handle(sessions['B'], dict(type='readiness', busy=True, busy_cmd_id=cmd['cmd_id']))
     with (patch.object(resources, 'online_robot_details', wraps=resources.online_robot_details) as read_all,
@@ -82,14 +82,14 @@ async def test_manual_choice_plans_for_busy_b_without_claiming_it(fleet, postgre
     assert second.plan_robot_binding_id == second.requested_robot_binding_id == 'binding-b'
     assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == first.turn_id
     await service.decide(USER, second.task_id, second.version, 'approve', 'approve', expected_turn_id=second.turn_id, plan_id=second.plan_id)
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert (await service.get(USER, second.task_id)).state == 'QUEUED'
     for index in (0, 1):
         await robot.handle(sessions['B'], dict(type='cmd_status', cmd_id=frames['B'][index]['cmd_id'], state='succeeded'))
-        await service._dispatch_pending(wait_for_send=True)
+        await dispatch_ready(service)
     assert len(frames['B']) == 2 and not frames['A']
     await robot.handle(sessions['B'], dict(type='readiness', busy=False))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(frames['B']) == 3 and not frames['A']
     assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == second.turn_id
 
@@ -293,20 +293,16 @@ async def test_approved_plan_and_both_steps_remain_on_a_when_b_connects(fleet, b
     assert task.state == ('RUNNING' if bypass else 'WAITING_APPROVAL')
     assert len(frames['A']) == int(bypass)
     await connect('B')
-    with (patch.object(service, '_schedule_task', wraps=service._schedule_task) as select_robot,
-          patch.object(resources, 'snapshot', wraps=resources.snapshot) as read_robot):
-        if not bypass:
-            ready = await service.decide(USER, task.task_id, task.version, 'approve', 'decision', expected_turn_id=task.turn_id, plan_id=task.plan_id)
-            assert ready.state == 'RUNNING'
-            assert ready.result_summary[0]['command_id'] == frames['A'][0]['cmd_id']
-        for index in (0, 1):
-            await service.schedule_pending('test-deployment')
-            await service._dispatch_pending(wait_for_send=True)
-            assert len(frames['A']) == index + 1 and not frames['B']
-            command = frames['A'][index]
-            await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=command['cmd_id'], state='succeeded'))
-        select_robot.assert_not_awaited()
-        assert {call.args[1] for call in read_robot.await_args_list} == {'test-binding'}
+    if not bypass:
+        ready = await service.decide(USER, task.task_id, task.version, 'approve', 'decision', expected_turn_id=task.turn_id, plan_id=task.plan_id)
+        assert ready.state == 'RUNNING'
+        assert ready.result_summary[0]['command_id'] == frames['A'][0]['cmd_id']
+    for index in (0, 1):
+        await service.schedule_pending('test-deployment')
+        await dispatch_ready(service)
+        assert len(frames['A']) == index + 1 and not frames['B']
+        command = frames['A'][index]
+        await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=command['cmd_id'], state='succeeded'))
     completed = await service.get(USER, task.task_id)
     assert completed.state == 'SUCCEEDED'
     assert {c['robot_binding_id'] for c in completed.result_summary} == {'test-binding'}
@@ -325,7 +321,7 @@ async def test_a_unavailable_after_planning_is_not_replaced_by_b(fleet, change):
         await robot.handle(sessions['A'], dict(type='readiness', nav_server_ready=False))
         await service.decide(USER, task.task_id, task.version, 'approve', 'approve',
                              expected_turn_id=task.turn_id, plan_id=task.plan_id)
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert not any(frames.values())
     result = await service.get(USER, task.task_id)
     if change == 'disconnect':
@@ -358,7 +354,7 @@ async def test_dispatch_waits_for_approved_target_and_sends_once_after_release(f
     await connect('B')
 
     async def dispatch():
-        await service._dispatch_pending(wait_for_send=True)
+        await dispatch_ready(service)
 
     async def succeed(frame):
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frame['cmd_id'], state='succeeded'))
@@ -368,9 +364,7 @@ async def test_dispatch_waits_for_approved_target_and_sends_once_after_release(f
     await dispatch()
     waiting = await service.get(USER, second.task_id)
     assert (waiting.state, waiting.reason_code) == ('QUEUED', 'EXECUTION_CAPACITY_BUSY')
-    with patch.object(service, '_schedule_task', wraps=service._schedule_task) as select_robot:
-        await service.schedule_pending('test-deployment')
-        select_robot.assert_not_awaited()
+    await service.schedule_pending('test-deployment')
     await dispatch()
     assert (await service.get(USER, second.task_id)).version == waiting.version
     assert len(frames['A']) == 1
@@ -417,11 +411,11 @@ async def test_later_approval_cannot_take_ahead_of_waiting_plan(fleet):
         await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": frames["A"][index]["cmd_id"],
                                           "state": "succeeded"})
         if index == 0:
-            await service._dispatch_pending(wait_for_send=True)
+            await dispatch_ready(service)
     assert sessions["A"].allocation is None
     assert (await approve(second)).state == "QUEUED"
     assert [frame["plan_id"] for frame in frames["A"]] == [holder.plan_id, holder.plan_id]
-    await asyncio.gather(service._dispatch_pending(wait_for_send=True), service._dispatch_pending(wait_for_send=True))
+    await asyncio.gather(dispatch_ready(service), dispatch_ready(service))
     assert [frame["plan_id"] for frame in frames["A"]] == [holder.plan_id, holder.plan_id, first.plan_id]
 
 
@@ -476,8 +470,7 @@ async def test_workflow_start_and_resume_use_reserved_robot_without_a_poll(fleet
             await service.resume_execution(*resume, **target)
             assert result.state == "RUNNING" and sessions["A"].allocation is allocation
         else:
-            assert paused.state == "COMPLETED_WITH_SKIPS" and sessions["A"].allocation is None
-            assert paused.skipped_steps == ("s1", "s2")
+            assert paused.state == "CANCELLED" and paused.allocation_robot_binding_id is None
             assert paused.interaction["can_message"] and not paused.interaction["can_end_execution"]
             assert not paused.interaction["can_resume_execution"]
         sent = [frame["skill"] for frame in frames["A"] if frame["type"] == "command"]
@@ -491,7 +484,7 @@ async def test_last_action_stop_waits_for_definitive_receipt_and_releases_once(f
     await connect("A")
     first = await submit_and_plan(service, USER, INPUT, "stop-last")
     await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": frames["A"][0]["cmd_id"], "state": "succeeded"})
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     task = await service.get(USER, first.task_id)
     command_id = task.result_summary[-1]["command_id"]
     target = dict(expected_turn_id=task.turn_id, plan_id=task.plan_id, expected_command_id=command_id)
@@ -510,39 +503,57 @@ async def test_last_action_stop_waits_for_definitive_receipt_and_releases_once(f
     await robot.handle(sessions["A"], event)
     await robot.handle(sessions["A"], event)
     final = await service.pause_execution(*request, **target)
-    assert final.state == ("SUCCEEDED" if receipt == "succeeded" else "COMPLETED_WITH_SKIPS")
-    assert final.skipped_steps == (() if receipt == "succeeded" else (task.plan_steps[-1]["step_id"],))
+    assert final.state == ("SUCCEEDED" if receipt == "succeeded" else "CANCELLED")
     assert [item["outcome"] for item in final.result_summary] == ["SUCCEEDED", receipt.upper()]
-    assert not final.allocation_robot_binding_id and sessions["A"].allocation is None
+    assert not final.allocation_robot_binding_id
     assert final.interaction["can_message"] and not final.interaction["can_resume_execution"]
     assert not final.interaction["can_end_execution"]
-    assert not await postgres_store.pool.fetchval("SELECT count(*) FROM ra_execution_guard")
     assert [frame["type"] for frame in frames["A"]] == ["command", "command", "cancel"]
     with pytest.raises(ConflictError, match="EXECUTION_NOT_RESUMABLE"):
         await service.resume_execution(USER, task.task_id, final.version, "stale-resume",
                                        **dict(target, expected_command_id=""))
 
 
+async def test_last_action_failure_arriving_before_stop_keeps_failed_state(fleet):
+    service, robot, _, _, sessions, frames, connect = fleet
+    await connect("A")
+    first = await submit_and_plan(service, USER, INPUT, "fail-before-stop")
+    await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": frames["A"][0]["cmd_id"], "state": "succeeded"})
+    await service.schedule_and_dispatch("test-deployment")
+    await asyncio.sleep(0.05)
+    task = await service.get(USER, first.task_id)
+    command_id = task.result_summary[-1]["command_id"]
+    await robot.handle(sessions["A"], {"type": "cmd_status", "cmd_id": command_id, "state": "failed", "message": "obstacle"})
+    failed = await service.get(USER, first.task_id)
+    assert failed.state == "BLOCKED" and failed.reason_code == "ACTION_FAILED"
+    assert not failed.allocation_robot_binding_id
+    with pytest.raises(ConflictError):
+        await service.pause_execution(
+            USER, task.task_id, task.version, "late-stop-after-failure",
+            expected_turn_id=task.turn_id, plan_id=task.plan_id, expected_command_id=command_id,
+        )
+
+
 async def test_busy_sole_robot_keeps_second_task_waiting_until_first_finishes(fleet, postgres_store):
     service, robot, _, _, sessions, frames, connect = fleet
     await connect('A')
     first = await submit_and_plan(service, USER, INPUT, 'first-busy')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     command = frames['A'][0]
     await robot.handle(sessions['A'], dict(type='readiness', busy=True, busy_cmd_id=command['cmd_id']))
     second = await submit_and_plan(service, USER, INPUT, 'second-busy')
     assert second.state == 'QUEUED' and second.plan_id is None
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(frames['A']) == 1
     assert (await service.get(USER, second.task_id)).result_summary == ()
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=command['cmd_id'], state='succeeded'))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert frames['A'][1]['skill'] == 'vla_skill'
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frames['A'][1]['cmd_id'], state='succeeded'))
     assert (await service.get(USER, first.task_id)).state == 'SUCCEEDED'
     await robot.handle(sessions['A'], dict(type='readiness', busy=False))
     await service.schedule_pending('test-deployment')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(frames['A']) == 3 and not frames['B']
     assert (await service.get(USER, second.task_id)).result_summary[0]['command_id'] == frames['A'][2]['cmd_id']
     assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == second.task_id

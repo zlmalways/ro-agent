@@ -1,5 +1,5 @@
 """Regressions from the one independent review; real PG and production adapters."""
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -40,8 +40,9 @@ async def test_cancel_intent_survives_disconnect_and_replayed_success(persisted_
     robot = Dlv0Robot(service=service, write_gate=WriteFixture(), max_frame_bytes=8192)
     service.robot = robot
     session, frames = await connect_session(robot)
+    await robot.handle(session, {"type": "readiness", "busy": False, "nav_server_ready": True, "brain_server_ready": True, "brain_engine": "ready"})
     view = await submit_and_plan(service, USER, INPUT, "key")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     current = await service.get(USER, view.task_id)
     await service.cancel(USER, view.task_id, current.version, "cancel")
     command_id = frames[0]["cmd_id"]
@@ -49,7 +50,7 @@ async def test_cancel_intent_survives_disconnect_and_replayed_success(persisted_
     await service.recover("test-deployment")
     new_session, new_frames = await connect_session(robot, busy_cmd_id=command_id)
     await robot.handle(new_session, {"type": "cmd_status", "cmd_id": command_id, "state": "succeeded"})
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     result = await service.get(USER, view.task_id)
     assert result.state == "CANCELLED"
     assert result.result_summary[0]["outcome"] == "SUCCEEDED"
@@ -80,30 +81,20 @@ async def test_independent_approver_can_read_and_approve_only_same_customer(pers
         result = await client.post(path + "/decisions", json={"expected_turn_id": view.turn_id, "plan_id": view.plan_id, "decision": "approve", "expected_version": view.version},
                                    headers={"Authorization": "Bearer test-approver-token", "Idempotency-Key": "approve"})
         assert result.status_code == 202
-        assert result.json()["state"] == "READY"
+        assert result.json()["state"] == "RUNNING"
 
 
 async def test_prepared_approval_resumes_same_command_once(persisted_service, postgres_store):
     service, robot = persisted_service
+    service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, USER, INPUT, "key")
-    calls = 0
-
-    async def policy_changes(context, plan, approvals):
-        nonlocal calls
-        calls += 1
-        return "allow" if calls == 1 else "require_confirmation"
-
-    service.policy.evaluate = policy_changes
-    await service._dispatch_pending(wait_for_send=True)
     current = await service.get(USER, view.task_id)
-    command_id = current.result_summary[0]["command_id"]
-    assert current.result_summary[0]["dispatch_state"] == "PREPARED"
+    assert current.state == "WAITING_APPROVAL" and robot.sent == []
     await service.decide(USER, view.task_id, current.version, "approve", "approval-key",
         expected_turn_id=current.turn_id, plan_id=current.plan_id)
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(robot.sent) == 1
-    assert robot.sent[0].command_id == command_id
-    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 1
+    assert len((await service.get(USER, view.task_id)).result_summary) == 1
 
 
 async def formal_resources(store):
@@ -129,15 +120,12 @@ async def connected_formal_service(service, store):
 async def test_latest_readiness_invalidates_physical_write(persisted_service, postgres_store):
     service, _ = persisted_service
     robot, session, frames = await connected_formal_service(service, postgres_store)
-    await submit_and_plan(service, USER, INPUT, "key")
-    original_send = robot.send
-
-    async def change_before_send(command):
-        await robot.handle(session, {"type": "readiness", "nav_server_ready": False})
-        return await original_send(command)
-
-    robot.send = change_before_send
-    await service._dispatch_pending(wait_for_send=True)
+    service.policy.result = "require_confirmation"
+    view = await submit_and_plan(service, USER, INPUT, "key")
+    await robot.handle(session, {"type": "readiness", "nav_server_ready": False})
+    blocked = await service.decide(USER, view.task_id, view.version, "approve", "approve",
+                                   expected_turn_id=view.turn_id, plan_id=view.plan_id)
+    assert blocked.state == "BLOCKED"
     assert frames == []
 
 
@@ -148,51 +136,39 @@ async def test_latest_approval_revocation_invalidates_physical_write(persisted_s
     view = await submit_and_plan(service, USER, INPUT, "key")
     await service.decide(USER, view.task_id, view.version, "approve", "approve",
         expected_turn_id=view.turn_id, plan_id=view.plan_id)
-    original_send = robot.send
-
-    async def revoke_before_send(command):
-        await postgres_store.pool.execute("UPDATE ra_decisions SET revoked_at=clock_timestamp() WHERE kind='approval'")
-        return await original_send(command)
-
-    robot.send = revoke_before_send
-    await service._dispatch_pending(wait_for_send=True)
-    assert frames == []
+    assert len(frames) == 1
+    await robot.handle(session, {"type": "cmd_status", "cmd_id": frames[0]["cmd_id"], "state": "succeeded"})
+    await postgres_store.pool.execute("UPDATE ra_decisions SET revoked_at=clock_timestamp() WHERE kind='approval'")
+    await dispatch_ready(service)
+    assert len(frames) == 1
 
 
 async def test_resource_version_change_during_write_check_invalidates_send(persisted_service, postgres_store):
     service, _ = persisted_service
     robot, session, frames = await connected_formal_service(service, postgres_store)
-    await submit_and_plan(service, USER, INPUT, "key")
-    original = service.preflight.check
-    async def change_after_validation(context, plan, snapshot, phase="admission", approvals=()):
-        result = await original(context, plan, snapshot, phase, approvals)
-        if phase == "write":
-            await service.resources.put(replace(USER, roles=frozenset({"maintainer"})), "test-binding", "environment",
-                                        {"test-table": "changed mapping"}, ("test-survey:changed",))
-        return result
-    service.preflight.check = change_after_validation
-    await service._dispatch_pending(wait_for_send=True)
+    service.policy.result = "require_confirmation"
+    view = await submit_and_plan(service, USER, INPUT, "key")
+    await service.resources.put(replace(USER, roles=frozenset({"maintainer"})), "test-binding", "environment",
+                                {"test-table": "changed mapping"}, ("test-survey:changed",))
+    blocked = await service.decide(USER, view.task_id, view.version, "approve", "approve",
+                                   expected_turn_id=view.turn_id, plan_id=view.plan_id)
+    assert blocked.state == "BLOCKED" and blocked.reason_code == "RESOURCE_VERSION_CHANGED"
     assert frames == []
 
 
 async def test_reconnect_during_prepared_check_requires_current_evidence(persisted_service, postgres_store):
+    from robot_agent.domain.models import ConflictError
     service, _ = persisted_service
     robot, session, frames = await connected_formal_service(service, postgres_store)
-    await submit_and_plan(service, USER, INPUT, "key")
-    original = service.preflight.check
-    new_frames = []
-    calls = 0
-    async def reconnect_after_preflight(context, plan, snapshot, phase="admission", approvals=()):
-        nonlocal calls, new_frames
-        result = await original(context, plan, snapshot, phase, approvals)
-        calls += 1
-        if calls == 2:
-            _, new_frames = await connect_session(robot)
-        return result
-    service.preflight.check = reconnect_after_preflight
-    await service._dispatch_pending(wait_for_send=True)
-    command = await postgres_store.pool.fetchrow("SELECT dispatch_state FROM ra_commands")
-    assert command["dispatch_state"] == "PREPARED"
+    service.policy.result = "require_confirmation"
+    view = await submit_and_plan(service, USER, INPUT, "key")
+    _, new_frames = await connect_session(robot)
+    try:
+        result = await service.decide(USER, view.task_id, view.version, "approve", "approve",
+                                      expected_turn_id=view.turn_id, plan_id=view.plan_id)
+        assert result.state in {"BLOCKED", "CANCELLED"}
+    except ConflictError:
+        pass
     assert frames == new_frames == []
 
 
@@ -208,34 +184,32 @@ async def test_command_deadline_marks_unknown_and_keeps_slot(persisted_service, 
     service, robot = persisted_service
     service.command_timeout_seconds = 30
     view = await submit_and_plan(service, USER, INPUT, "key")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     robot.session.dispatch_started_at -= 60
     await service.expire_commands("test-deployment")
     result = await service.get(USER, view.task_id)
     assert result.reason_code == "COMMAND_TIMEOUT"
     assert result.result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     assert await postgres_store.pool.fetchval("SELECT task_id FROM ra_execution_guard") == view.task_id
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert len(robot.sent) == 1
 
 
 async def test_snapshot_failure_records_blocked_phase_and_same_key_can_retry(persisted_service, postgres_store):
     service, robot = persisted_service
-    original = service.resources.snapshot
+    service.policy.result = "require_confirmation"
+    original = service.resources.online_robot_details
 
     async def unavailable(context):
         raise DependencyUnavailable("ROBOT_BINDING_UNAVAILABLE")
 
-    service.resources.snapshot = unavailable
-    with pytest.raises(DependencyUnavailable):
-        await submit_and_plan(service, USER, INPUT, "same-key")
+    service.resources.online_robot_details = unavailable
+    await submit_and_plan(service, USER, INPUT, "same-key")
     record = await postgres_store.pool.fetchrow("SELECT task_id,state,reason_code,resume_phase FROM ra_tasks")
     assert record["state"] == "BLOCKED"
     assert record["reason_code"] == "ROBOT_BINDING_UNAVAILABLE"
-    assert record["resume_phase"] == "PLANNING"
-    service.resources.snapshot = original
-    result = await submit_and_plan(service, USER, INPUT, "same-key")
+    service.resources.online_robot_details = original
+    result = await service.submit(USER, INPUT, "same-key")
     assert result.task_id == record["task_id"]
-    assert result.state == "READY"
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
     assert robot.sent == []

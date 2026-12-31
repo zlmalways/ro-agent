@@ -1,4 +1,4 @@
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 from datetime import datetime, timezone
 
 import pytest
@@ -23,34 +23,42 @@ async def test_identity_credential_binds_customer_and_robot():
 
 
 async def test_current_deny_overrides_approval(persisted_service):
+    from robot_agent.domain.models import RobotEvent
     service, robot = persisted_service
     context = TrustedContext("test-customer", "user", "test-user")
     service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
     approved = await service.decide(context, view.task_id, view.version, "approve", "decision-key",
         expected_turn_id=view.turn_id, plan_id=view.plan_id)
+    assert approved.plan_id == view.plan_id and len(robot.sent) == 1
+    await service.on_robot_event(RobotEvent("s1-ok", context.customer_id, "test-binding", 1,
+                                            robot.sent[0].command_id, "succeeded"))
     service.policy.result = "deny"
-    await service._dispatch_pending(wait_for_send=True)
-    assert robot.sent == []
-    assert approved.plan_id == view.plan_id
+    await dispatch_ready(service)
+    assert len(robot.sent) == 1
 
 
 async def test_revoked_approval_prevents_dispatch(persisted_service, postgres_store):
+    from robot_agent.domain.models import RobotEvent
     service, robot = persisted_service
     context = TrustedContext("test-customer", "user", "test-user")
     service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
     await service.decide(context, view.task_id, view.version, "approve", "decision-key",
         expected_turn_id=view.turn_id, plan_id=view.plan_id)
+    assert len(robot.sent) == 1
+    await service.on_robot_event(RobotEvent("s1-ok", context.customer_id, "test-binding", 1,
+                                            robot.sent[0].command_id, "succeeded"))
     await postgres_store.pool.execute("UPDATE ra_decisions SET revoked_at=$1 WHERE kind='approval'", datetime.now(timezone.utc))
-    await service._dispatch_pending(wait_for_send=True)
-    assert robot.sent == []
+    await dispatch_ready(service)
+    assert len(robot.sent) == 1
 
 
 async def test_changed_resource_blocks_without_replacing_planned_target(persisted_service):
     from dataclasses import replace
     service, robot = persisted_service
     context = TrustedContext("test-customer", "user", "test-user")
+    service.policy.result = "require_confirmation"
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
     original = service.resources.snapshot
 
@@ -58,8 +66,8 @@ async def test_changed_resource_blocks_without_replacing_planned_target(persiste
         return replace(await original(context, binding_id), waypoints={"test-table": "environment:v2:table"})
 
     service.resources.snapshot = changed_snapshot
-    await service._dispatch_pending(wait_for_send=True)
-    result = await service.get(context, view.task_id)
+    result = await service.decide(context, view.task_id, view.version, "approve", "decision-key",
+                                  expected_turn_id=view.turn_id, plan_id=view.plan_id)
     assert result.reason_code == "RESOURCE_VERSION_CHANGED"
     assert robot.sent == []
 
@@ -69,11 +77,11 @@ async def test_approval_cannot_clear_unknown_result(persisted_service):
     service, robot = persisted_service
     context = TrustedContext("test-customer", "user", "test-user")
     view = await submit_and_plan(service, context, TaskInput("req", "web", "test", ""), "key")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     await service.on_robot_disconnected({"customer_id": context.customer_id, "binding_id": "test-binding"}, 1)
     blocked = await service.get(context, view.task_id)
     with pytest.raises(ConflictError):
         await service.decide(context, view.task_id, blocked.version, "approve", "decision-key",
             expected_turn_id=blocked.turn_id, plan_id=blocked.plan_id)
-    assert (await service.get(context, view.task_id)).reason_code == "RESULT_UNKNOWN"
+    assert (await service.get(context, view.task_id)).result_summary[0]["outcome"] == "RESULT_UNKNOWN"
     assert len(robot.sent) == 1

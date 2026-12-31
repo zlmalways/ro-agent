@@ -45,7 +45,7 @@ class VoiceService:
             try:
                 view = await self.inputs.audio(context, audio, "audio/wav", request_key or str(uuid4()),
                                                       wait_for_plan=True)
-            except (DependencyUnavailable, PlanError) as exc:
+            except (DependencyUnavailable, PlanError, ConflictError) as exc:
                 error = str(exc)
         frames = await self.output.render(robot_id=robot_id, transcript="", view=view, error=error)
         for frame in frames:
@@ -94,23 +94,37 @@ class VoiceService:
 
     async def deliver(self, session, audio, *, woke, capture_id=None):
         binding = session["binding"]
-        if self.sessions.get((binding["customer_id"], binding["binding_id"])) is not session:
+        key = (binding["customer_id"], binding["binding_id"])
+        if self.sessions.get(key) is not session:
             return
         context = TrustedContext(binding["customer_id"], "robot", binding["binding_id"])
         async with session["lock"]:
+            if self.sessions.get(key) is not session:
+                return
             await session["send"]({"type": "state", "state": "thinking",
                                    **({"capture_id": capture_id} if capture_id is not None else {})})
             if self.wake_evaluation is not None:
                 try:
                     result = await self.wake_evaluation.evaluate_audio(
                         context, audio, str(uuid4()),
-                        is_current=lambda: self.sessions.get((binding["customer_id"], binding["binding_id"])) is session,
+                        is_current=lambda: self.sessions.get(key) is session,
                     )
+                    if self.sessions.get(key) is not session:
+                        return
+                    if capture_id is not None:
+                        result = {**result, "capture_id": capture_id}
                     await session["send"](result)
                 except (DependencyUnavailable, PlanError, ConflictError) as exc:
-                    await session["send"]({"type": "state", "state": "error", "message": str(exc)})
+                    if self.sessions.get(key) is not session:
+                        return
+                    err_frame = {"type": "state", "state": "error", "message": str(exc)}
+                    if capture_id is not None:
+                        err_frame["capture_id"] = capture_id
+                    await session["send"](err_frame)
                 return
             frames = await self.submit(context, binding["wire_robot_id"], audio, "", woke=woke)
+            if self.sessions.get(key) is not session:
+                return
             for frame in frames[1:]:
                 if capture_id is not None:
                     frame = {**frame, "capture_id": capture_id}
@@ -121,12 +135,17 @@ class VoiceService:
     async def deliver_text(self, session, text, *, request_key, conversation_id=None):
         """Accept text from a trusted upstream voice model on the voice socket."""
         binding = session["binding"]
-        if self.sessions.get((binding["customer_id"], binding["binding_id"])) is not session:
+        key = (binding["customer_id"], binding["binding_id"])
+        if self.sessions.get(key) is not session:
             return
         context = TrustedContext(binding["customer_id"], "robot", binding["binding_id"])
         async with session["lock"]:
+            if self.sessions.get(key) is not session:
+                return
             view = await self.inputs.submit_text(context, request_key, text,
                                                  conversation_id=conversation_id)
+        if self.sessions.get(key) is not session:
+            return
         receipt = {"type": "text_task", "request_key": request_key,
                    "task_id": view.task_id, "turn_id": view.turn_id or view.task_id,
                    "version": view.version, "state": view.state}
@@ -139,6 +158,7 @@ class VoiceService:
         if not self.allow_unwoken_pcm and self.wake_evaluation is None:
             raise PlanError("PCM_TASK_SUBMISSION_DISABLED")
         if segment.end_reason != "silence":
+            session["pcm_admissions"].pop(segment.segment_id, None)
             raise PlanError("PCM_TOO_LONG")
         binding = session["binding"]
         key = (binding["customer_id"], binding["binding_id"])

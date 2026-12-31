@@ -39,7 +39,7 @@ def parse_frame(value):
             if key in value and (not isinstance(value[key], list) or any(not isinstance(item, str) for item in value[key])):
                 raise PlanError("invalid hello list")
         for key in ("busy_cmd_id", "runtime_id", "executor"):
-            if key in value and not isinstance(value[key], str):
+            if key in value and value[key] is not None and not isinstance(value[key], str):
                 raise PlanError("invalid hello identifier")
         fields = ("robot_id", "skills", "capabilities", "runtime_id") + READINESS_FIELDS
     elif kind == "cmd_status":

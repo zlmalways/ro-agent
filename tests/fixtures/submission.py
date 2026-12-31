@@ -8,6 +8,20 @@ HTTP admission and production-runtime acceptance tests do not use these helpers.
 from contextlib import asynccontextmanager
 
 
+async def dispatch_ready(service):
+    """Run one public schedule+dispatch pass and wait for spawned dispatch/plan tasks to finish."""
+    import asyncio
+    await service.schedule_and_dispatch(service.store.deployment_id)
+    while True:
+        jobs = [t for t in asyncio.all_tasks()
+                if not t.done() and t is not asyncio.current_task()
+                and t.get_name().startswith(("dispatch:", "plan:"))]
+        if not jobs:
+            break
+        await asyncio.gather(*jobs, return_exceptions=True)
+    service.raise_background_error()
+
+
 async def submit_and_plan(service, context, value, key):
     view = await service.submit(context, value, key)
     if view.state == "RECEIVED":

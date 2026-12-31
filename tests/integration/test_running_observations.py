@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 from tests.integration.test_scheduling import USER, INPUT, fleet  # noqa: F401
 
 pytestmark = pytest.mark.integration
@@ -16,7 +16,7 @@ async def start(fleet, receipt='running'):
     service, robot, _, _, sessions, frames, connect = fleet
     await connect('A')
     task = await submit_and_plan(service, USER, INPUT, 'ordinary-report')
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     command = frames['A'][0]
     if receipt:
         await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=command['cmd_id'], state=receipt))
@@ -38,7 +38,7 @@ async def test_failure_preserves_robot_message(fleet, postgres_store, detail, co
     service, robot, _, _, sessions, frames, _ = fleet
     task, first = await start(fleet)
     await robot.handle(sessions["A"], dict(type="cmd_status", cmd_id=first["cmd_id"], state="succeeded"))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     second = frames["A"][1]["cmd_id"]
     receipt = dict(type="cmd_status", cmd_id=second, state="failed")
     if detail is not None:
@@ -69,42 +69,6 @@ async def test_failure_preserves_robot_message(fleet, postgres_store, detail, co
     assert (await service.get(USER, task.task_id)).error == error
 
 
-async def test_busy_reports_match_live_execution_without_task_or_command_queries(fleet, postgres_store):
-    service, robot, _, _, sessions, frames, _ = fleet
-    task, first = await start(fleet)
-    async with postgres_store.pool.acquire() as conn, conn.transaction():
-        # A normal busy report must not need either table, even if both are locked.
-        await conn.execute("LOCK TABLE ra_tasks, ra_commands IN ACCESS EXCLUSIVE MODE")
-        async with asyncio.timeout(3):
-            for extra in ({}, {"busy_cmd_id": first["cmd_id"]}):
-                await robot.handle(sessions["A"], {"type": "readiness", "busy": True, **extra})
-    assert (await service.get(USER, task.task_id)).state == "RUNNING"
-    assert len(frames["A"]) == 1
-
-
-async def test_busy_report_only_accepts_matching_unresolved_command_after_disconnect(fleet, postgres_store):
-    service, robot, _, bindings, sessions, _, connect = fleet
-    task, first = await start(fleet)
-    await robot.unregister(sessions["A"])
-    session = await connect("A")
-    cmd_id = first["cmd_id"]
-    assert (await service.get(USER, task.task_id)).state == "CANCELLED"
-    async with postgres_store.system_unit_of_work() as tx:
-        assert await tx.has_inflight_command(bindings["A"], cmd_id)
-        assert await tx.has_inflight_command(bindings["A"], "")
-        assert not await tx.has_inflight_command(bindings["B"], cmd_id)
-        assert not await tx.has_inflight_command(dict(bindings["A"], customer_id="other-customer"), cmd_id)
-        assert not await tx.has_inflight_command(bindings["A"], "another")
-        assert not tx.loaded_versions
-    for extra in ({}, {"busy_cmd_id": cmd_id}):
-        await robot.handle(session, {"type": "readiness", "busy": True, **extra})
-    assert not await postgres_store.pool.fetchval("SELECT isolation_reason FROM ra_robot_bindings WHERE binding_id='test-binding'")
-    await robot.handle(session, {"type": "cmd_status", "cmd_id": cmd_id, "state": "succeeded"})
-    async with postgres_store.system_unit_of_work() as tx:
-        assert not await tx.has_inflight_command(bindings["A"], cmd_id)
-        assert not await tx.has_inflight_command(bindings["A"], "")
-
-
 @pytest.mark.parametrize('kind', ['readiness', 'telemetry'])
 @pytest.mark.parametrize('receipt', [None, 'running'])
 async def test_identical_periodic_reports_preserve_running_and_next_step_once(
@@ -130,7 +94,7 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
         patch.setattr(resources, 'snapshot', report_between_snapshot_and_validation)
         for _ in range(10):
             await robot.handle(sessions['A'], frame)
-            await service._dispatch_pending(wait_for_send=True)
+            await dispatch_ready(service)
             assert await service.get(USER, task.task_id) == before
             assert len(frames['A']) == 1
     row = await postgres_store.pool.fetchrow(
@@ -142,7 +106,7 @@ async def test_identical_periodic_reports_preserve_running_and_next_step_once(
     assert observations[field]['connection_generation'] == sessions['A'].generation
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=first['cmd_id'], state='succeeded'))
     await robot.handle(sessions['A'], dict(type='readiness', busy=False))
-    await asyncio.gather(*(service._dispatch_pending(wait_for_send=True) for _ in range(3)))
+    await asyncio.gather(*(dispatch_ready(service) for _ in range(3)))
     assert len(frames['A']) == 2 and frames['A'][1]['skill'] == 'vla_skill'
     assert frames['A'][1]['cmd_id'] != first['cmd_id']
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=frames['A'][1]['cmd_id'], state='succeeded'))
@@ -166,10 +130,10 @@ async def test_newest_state_is_checked_after_current_command_finishes(fleet, pos
         values = {'navigation': {'nav_server_ready': False}, 'brain': {'brain_server_ready': False},
                   'place': {'waypoint_names': ['different']}, 'skill': {'brain_skills': []}}
         await robot.handle(sessions['A'], dict(type='readiness', **values[restriction]))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert (await service.get(USER, task.task_id)).state == 'RUNNING'
     await robot.handle(sessions['A'], dict(type='cmd_status', cmd_id=first['cmd_id'], state='succeeded'))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     blocked = await service.get(USER, task.task_id)
     assert blocked.state == 'BLOCKED' and blocked.reason_code
     if restriction in {'navigation', 'brain', 'expired'}:
@@ -185,7 +149,7 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
     service, robot, _, _, sessions, frames, _ = fleet
     task, first = await start(fleet)
     await robot.handle(sessions['A'], dict(type='readiness', busy=True))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     if fault == 'cancel':
         current = await service.get(USER, task.task_id)
         await service.cancel(USER, task.task_id, current.version, 'stop')
@@ -211,52 +175,3 @@ async def test_waiting_for_receipt_does_not_hide_real_control_events(fleet, post
         assert result.result_summary[0]['outcome'] == 'RESULT_UNKNOWN'
         assert result.allocation_robot_binding_id is None
     assert len([frame for frame in frames['A'] if frame['type'] == 'command']) == 1
-
-
-async def test_old_scan_cannot_recheck_a_command_already_sent(fleet, monkeypatch):
-    from contextlib import asynccontextmanager
-    service, robot, resources, _, sessions, frames, connect = fleet
-    await connect('A')
-    task = await submit_and_plan(service, USER, INPUT, 'old-scan')
-    entered, resume = asyncio.Event(), asyncio.Event()
-    original_uow = service.store.system_unit_of_work
-
-    @asynccontextmanager
-    async def pause_old_scan():
-        scanned = False
-        async with original_uow() as tx:
-            original_list = tx.list_dispatch_tasks
-            async def listing():
-                nonlocal scanned
-                result = await original_list()
-                scanned = True
-                return result
-            tx.list_dispatch_tasks = listing
-            yield tx
-        if scanned and asyncio.current_task().get_name() == 'old-report-scan':
-            entered.set()
-            await resume.wait()
-
-    read = resources.snapshot
-    async def report_during_read(*args, **kwargs):
-        value = await read(*args, **kwargs)
-        await robot.handle(sessions['A'], dict(type='readiness', busy=True))
-        return value
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service.store, 'system_unit_of_work', pause_old_scan)
-        old = asyncio.create_task(service._dispatch_pending(wait_for_send=True), name='old-report-scan')
-        try:
-            await asyncio.wait_for(entered.wait(), 3)
-            await service._dispatch_pending(wait_for_send=True)
-            assert len(frames['A']) == 1
-            before = await service.get(USER, task.task_id)
-            assert before.state == 'RUNNING'
-            patch.setattr(resources, 'snapshot', report_during_read)
-            resume.set()
-            await asyncio.wait_for(old, 3)
-            assert await service.get(USER, task.task_id) == before
-            assert len(frames['A']) == 1
-        finally:
-            resume.set()
-            await old

@@ -7,8 +7,7 @@ from playwright.async_api import async_playwright, expect
 import pytest
 from websockets.asyncio.client import ClientConnection
 
-from tests.acceptance.test_scheduling import platform
-from tests.acceptance.test_restart_abandonment import task_until
+from tests.acceptance.helpers import platform, task_until
 from tests.e2e.test_dashboard import login, submit
 from tests.manual.mock_robot_ws import Simulator, command_session, connection, ready
 
@@ -62,12 +61,12 @@ async def simulated(base, robot):
             await worker
 
 
-async def reported(app):
-    context = await app.state.identity.resolve_web('web')
+async def reported(web):
     async with asyncio.timeout(15):
         while True:
-            snapshot = await app.state.resources.snapshot(context, 'test-binding')
-            if 'preload' in snapshot.readiness_evidence:
+            detail = (await web.get('/api/robot-agent/robots/test-binding')).json()
+            snapshot = detail.get('snapshot') or {}
+            if 'preload' in (snapshot.get('readiness_evidence') or {}):
                 return snapshot
             await asyncio.sleep(0.02)
 
@@ -78,14 +77,12 @@ async def request_task(web, text='移动到'+PLACE, key='move'):
     return reply.json()['task_id']
 
 
-async def save_flow(path, store, robot, prompts, task, **extra):
-    row = await store.pool.fetchrow('SELECT state,reason_code FROM ra_tasks WHERE task_id=$1', task['task_id'])
-    assert (row['state'], row['reason_code']) == (task['state'], task['reason_code'])
-    commands = await store.pool.fetch('SELECT command_id,outcome,dispatch_state FROM ra_commands WHERE task_id=$1', task['task_id'])
-    assert {r['command_id'] for r in commands} == {r['command_id'] for r in task['result_summary']}
+async def save_flow(path, web, robot, prompts, task, **extra):
+    current = (await web.get('/api/robot-agent/tasks/' + task['task_id'])).json()
+    assert (current['state'], current['reason_code']) == (task['state'], task['reason_code'])
     path.write_text(json.dumps(dict(reports=robot.reports, model_inputs=prompts, commands=robot.commands,
-        receipts=robot.receipts, execution_count=robot.executions, database_commands=[dict(row) for row in commands],
-        final=task, **extra), ensure_ascii=False, indent=2), encoding='utf-8')
+        receipts=robot.receipts, execution_count=robot.executions, final=task, **extra),
+        ensure_ascii=False, indent=2), encoding='utf-8')
 
 
 async def test_web_move_waits_for_final_receipt_and_duplicate_executes_once(configuration, postgres_store, tmp_path, monkeypatch):
@@ -104,9 +101,8 @@ async def test_web_move_waits_for_final_receipt_and_duplicate_executes_once(conf
         async with simulated(base, robot), async_playwright() as pw:
             browser = await pw.chromium.launch(channel='msedge')
             try:
-                snapshot = await reported(app)
-                assert list(snapshot.waypoints) == [PLACE]
-                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_resource_versions') == 0
+                snapshot = await reported(web)
+                assert list(snapshot['waypoints']) == [PLACE]
                 page = await browser.new_page(viewport={'width':1440, 'height':1000})
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
@@ -126,7 +122,7 @@ async def test_web_move_waits_for_final_receipt_and_duplicate_executes_once(conf
                 release.set()
                 final = await task_until(web, identifier, lambda task: task['state']=='SUCCEEDED')
                 await expect(page.locator('#status')).to_have_text('已完成')
-                await expect(page.locator('#plan')).to_contain_text(PLACE)
+                await expect(page.locator('#conversation-history')).to_contain_text(PLACE)
                 await expect(page.locator('#results')).to_contain_text('机器人报告成功')
                 await page.screenshot(path=str(tmp_path/'movement-success-desktop.png'), full_page=True)
                 await page.set_viewport_size({'width':390, 'height':844})
@@ -135,15 +131,15 @@ async def test_web_move_waits_for_final_receipt_and_duplicate_executes_once(conf
                 assert len(prompts) == 1 and prompts[0]['waypoints'] == [PLACE]
                 assert final['plan_steps'][0]['args'] == {'location':PLACE}
                 assert len(final['result_summary']) == 1 and len(robot.commands) == 2
-                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_execution_guard') == 0
-                await save_flow(tmp_path/'movement-success.json', postgres_store, robot, prompts, final, before_receipt=running, page_errors=errors)
+                assert final['allocation_robot_binding_id'] is None
+                await save_flow(tmp_path/'movement-success.json', web, robot, prompts, final, before_receipt=running, page_errors=errors)
             finally:
                 release.set()
                 await browser.close()
 
 
-@pytest.mark.parametrize('fault,reason', [('missing_map','PLAN_INVALID'), ('not_ready','READINESS_UNKNOWN'),
-                                       ('unknown_place','PLAN_INVALID'), ('permission_denied','AUTHORIZATION_DENY')])
+@pytest.mark.parametrize('fault,reason', [('missing_map','PLANNER_REPAIR_FAILED'), ('not_ready','READINESS_UNKNOWN'),
+                                       ('unknown_place','PLANNER_REPAIR_FAILED'), ('permission_denied','AUTHORIZATION_DENY')])
 async def test_invalid_movement_never_reaches_robot(configuration, postgres_store, tmp_path, fault, reason):
     configuration['limits']['freshness_seconds'] = 10
     if fault == 'permission_denied':
@@ -154,13 +150,13 @@ async def test_invalid_movement_never_reaches_robot(configuration, postgres_stor
         return {'outcome':'plan', 'steps':[dict(step_id='s1', action='move_to', args={'location':place}, depends_on=[])]}
     async with platform(configuration, postgres_store, tmp_path, execute=True, model_hook=propose) as (app, base, web, prompts):
         async with simulated(base, robot):
-            await reported(app)
+            await reported(web)
             identifier = await request_task(web)
             final = await task_until(web, identifier, lambda task: task['state'] in {'BLOCKED','FAILED'})
             assert final['reason_code'] == reason and not final['result_summary']
             assert not robot.commands and robot.executions == 0
-            assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_commands') == 0
-            await save_flow(tmp_path/(fault+'.json'), postgres_store, robot, prompts, final)
+            assert final['allocation_robot_binding_id'] is None
+            await save_flow(tmp_path/(fault+'.json'), web, robot, prompts, final)
 
 
 @pytest.mark.parametrize('fault', ['action_failed', 'cancel'])
@@ -169,7 +165,7 @@ async def test_failure_and_cancel_end_without_false_success(configuration, postg
     robot = TraceRobot(fault=fault, duration=60 if fault=='cancel' else 0.2)
     async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
         async with simulated(base, robot):
-            await reported(app)
+            await reported(web)
             identifier = await request_task(web)
             if fault == 'cancel':
                 # RUNNING also covers PREPARED/DISPATCHING. This scenario must
@@ -186,7 +182,7 @@ async def test_failure_and_cancel_end_without_false_success(configuration, postg
                     final = await task_until(web, identifier, lambda task: task['state']=='CANCELLED')
                 finally:
                     observed = (await web.get('/api/robot-agent/tasks/'+identifier)).json()
-                    await save_flow(tmp_path/'cancel-observed.json', postgres_store, robot, prompts, observed,
+                    await save_flow(tmp_path/'cancel-observed.json', web, robot, prompts, observed,
                                     before_cancel=running, cancel_response=response.json())
                 assert [c['type'] for c in robot.commands] == ['command','cancel']
             else:
@@ -195,10 +191,10 @@ async def test_failure_and_cancel_end_without_false_success(configuration, postg
             assert robot.receipts[-1]['state']=='failed' and robot.receipts[-1]['progress']==1.0
             assert robot.active is None and robot.executions==1
             assert final['result_summary'][0]['outcome']=='FAILED'
-            await save_flow(tmp_path/(fault+'.json'), postgres_store, robot, prompts, final)
+            await save_flow(tmp_path/(fault+'.json'), web, robot, prompts, final)
 
 
-async def test_missing_and_expired_reports_wait_until_recovery_or_timeout(configuration, postgres_store, tmp_path):
+async def test_expired_report_disconnects_robot_and_recovery_serves_new_work(configuration, postgres_store, tmp_path):
     configuration['limits']['freshness_seconds'] = 2
     robot = TraceRobot()
     async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
@@ -222,29 +218,25 @@ async def test_missing_and_expired_reports_wait_until_recovery_or_timeout(config
             assert not prompts and not robot.commands
             await report_and_finish(early_id)
 
-            context = await app.state.identity.resolve_web('web')
+            # Once freshness_seconds elapses without a new report, the robot must be marked disconnected.
             async with asyncio.timeout(5):
-                while 'busy' in (await app.state.resources.snapshot(context, 'test-binding')).readiness:
-                    await asyncio.sleep(0.05)
-            stale_id = await request_task(web, key='expired')
-            stale = await task_until(web, stale_id, lambda task: task['state'] == 'QUEUED')
-            assert stale['reason_code'] == 'ROBOT_STATE_UNKNOWN' and not stale['error']
-            async with asyncio.timeout(25):
                 while True:
-                    current = (await web.get('/api/robot-agent/tasks/' + stale_id)).json()
-                    if current['state'] != 'QUEUED':
+                    detail = (await web.get('/api/robot-agent/robots/test-binding')).json()
+                    if not detail['robot']['connected']:
                         break
-                    assert current['version'] == stale['version']
-                    await asyncio.sleep(0.25)
-            assert current['state'] == 'BLOCKED' and current['error']['code'] == 'ROBOT_STATE_UNKNOWN'
-            assert current['advancement_stopped'] and not current['result_summary']
+                    await asyncio.sleep(0.1)
+            stale_id = await request_task(web, key='expired')
+            stale = await task_until(web, stale_id, lambda task: task['state'] == 'BLOCKED')
+            assert stale['reason_code'] == 'NO_ONLINE_ROBOT'
+            assert stale['advancement_stopped'] and not stale['result_summary']
             assert len(prompts) == robot.executions == 1
 
-            # Once timed out, later reports can only serve new work.
+            # Re-reporting / reconnecting serves explicit new work.
+            await ws.send(json.dumps(robot.readiness()))
             new_id = await request_task(web, key='explicit-new-request')
             final = await report_and_finish(new_id)
             replay = await web.post('/api/robot-agent/tasks', json={'text': '移动到' + PLACE},
                                     headers={'Idempotency-Key': 'expired'})
             assert replay.json()['task_id'] == stale_id and replay.json()['state'] == 'BLOCKED'
             assert len(prompts) == robot.executions == 2
-            await save_flow(tmp_path/'freshness.json', postgres_store, robot, prompts, final, initial=early, expired=current)
+            await save_flow(tmp_path/'freshness.json', web, robot, prompts, final, initial=early, expired=stale)

@@ -43,9 +43,12 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
 
     def propose_goal(request):
         # A deliberately untrusted model: even if the requested destination is absent, propose it.
-        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        prompts.append(context)
-        goal = context["goal"]
+        body = json.loads(request.content)
+        system = body["messages"][0]["content"]
+        marker = "当前机器人资料："
+        robot_context = json.loads(system[system.index(marker) + len(marker):].splitlines()[0])["robot_context"]
+        prompts.append(robot_context)
+        goal = next(m["content"] for m in reversed(body["messages"]) if m["role"] == "user")
         action, args = ("vla_skill", {"skill_id": goal}) if goal in {"拿水", "测试技能"} else ("move_to", {"location": goal})
         candidate = {"outcome": "plan", "steps": [{"step_id": "s1", "action": action, "args": args, "depends_on": []}]}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(candidate)}}]})
@@ -54,8 +57,11 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
                 httpx.AsyncClient(transport=httpx.MockTransport(propose_goal)) as model,
                 httpx.AsyncClient(base_url=base.replace("ws:", "http:"), trust_env=False,
                                   headers={"Authorization": "Bearer web"}) as web):
-        app.state.service.planner = OpenAICompatiblePlanner(ProviderConfig("gpt", "http://model.test", "test", "test", 5),
-                                                           client=model)
+        app.state.service.planner = OpenAICompatiblePlanner(
+            ProviderConfig("gpt", "http://model.test", "test", "test", 5),
+            client=model,
+            history_loader=app.state.service.store.conversation_messages,
+        )
 
         async def snapshot():
             response = await web.get("/api/robot-agent/resources/snapshot")
@@ -92,13 +98,13 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
                                        headers={"Idempotency-Key": "release-first-plan"})
             assert cancelled.status_code == 200 and cancelled.json()["state"] == "CANCELLED"
         else:
-            assert task["reason_code"] == "PLAN_INVALID"
+            assert task["reason_code"] == "PLANNER_REPAIR_FAILED"
 
-        assert (await submit("仅登记"))["reason_code"] == "PLAN_INVALID"
-        assert (await submit("从未上报"))["reason_code"] == "PLAN_INVALID"
+        assert (await submit("仅登记"))["reason_code"] == "PLANNER_REPAIR_FAILED"
+        assert (await submit("从未上报"))["reason_code"] == "PLANNER_REPAIR_FAILED"
 
         assert (await submit("拿水"))["state"] == "WAITING_APPROVAL"
-        assert (await submit("测试技能"))["reason_code"] == "PLAN_INVALID"
+        assert (await submit("测试技能"))["reason_code"] == "PLANNER_REPAIR_FAILED"
 
         # Expire just the actual report. Navigation and the skill list are still fresh.
         stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
@@ -106,5 +112,5 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
         shown = await snapshot()
         assert not shown["waypoints"] and shown["readiness"]["nav_server_ready"]
         assert set(shown["brain_skills"]) == {"拿水"}
-        assert (await submit("门口"))["reason_code"] == "PLAN_INVALID"
+        assert (await submit("门口"))["reason_code"] == "PLANNER_REPAIR_FAILED"
         assert prompts[-1]["waypoints"] == []

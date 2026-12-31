@@ -166,7 +166,7 @@ function createFleetWorkflows({request, node}) {
       const action = el('action').value;
       const target = selectedArgs();
       el('action').replaceChildren(...actions.map(key => new Option(kinds[key].label, key)));
-      if (!initial) el('action').value = action;
+      if (!initial && actions.includes(action)) el('action').value = action;
       targets(initial ? undefined : target);
       el('editor-status').textContent = !initial && target && !el('target').value
         ? '原先选择的目标已不可用，请重新选择。' : '';

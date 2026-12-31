@@ -7,17 +7,17 @@ from playwright.async_api import async_playwright, expect
 import httpx
 import pytest
 
-from tests.acceptance.test_scheduling import add_b, platform, robot_link
+from tests.acceptance.helpers import add_b, platform, robot_link
 from tests.fixtures.fleet import open_fleet
 
 pytestmark = pytest.mark.integration
 
 
 @asynccontextmanager
-async def fleet_page(configuration, store, tmp_path):
+async def fleet_page(configuration, store, tmp_path, *, skills=('move_to',)):
     add_b(configuration)
     configuration['users'].append(dict(customer_id='other',actor_id='other-user',roles=[],token_env='TOKEN_B'))
-    async with platform(configuration,store,tmp_path) as (app,base,web,_), robot_link(app,base) as ws:
+    async with platform(configuration,store,tmp_path) as (app,base,web,_), robot_link(app,base,skills=skills) as ws:
         async with async_playwright() as pw:
             browser=await pw.chromium.launch(channel='msedge')
             page=await browser.new_page()
@@ -46,7 +46,6 @@ async def test_reports_push_to_open_editor_and_expire_without_refresh(configurat
                 await page.goto(base.replace("ws:", "http:"))
                 await open_fleet(page, "web")
                 row = page.locator('[data-binding-id="test-binding"]')
-                await page.wait_for_function("() => page === 'robots' && fleetView?.detail?.robot.binding_id === 'test-binding'")
                 await expect(row).to_contain_text("机器人空闲")
                 requests = []
                 page.on("request", lambda r: requests.append(r.url))
@@ -68,8 +67,7 @@ async def test_reports_push_to_open_editor_and_expire_without_refresh(configurat
                     while session.observations["busy"]["received_at"] == received:
                         await asyncio.sleep(.01)
                 assert await row.evaluate("node => node === window.originalFleetRow")
-                await expect(row).to_contain_text("忙闲未知", timeout=6500)
-                await expect(row).to_contain_text("在线")
+                await expect(row).to_contain_text("离线", timeout=6500)
                 await expect(page.locator("#workflow-new")).to_be_disabled()
                 await robot.send(json.dumps(report))
                 await expect(row).to_contain_text("机器人空闲")
@@ -91,7 +89,7 @@ async def test_waypoint_change_updates_open_draft_and_invalidates_removed_target
         await target.select_option("研发桌一")
         await page.locator("#workflow-confirm").click()
         await ws.send(json.dumps({"type":"readiness", "waypoint_names":["冰箱","门口"]}))
-        await expect(target.locator("option")).to_have_text(["冰箱","门口"])
+        await expect(target.locator("option")).to_have_text(["冰箱", "门口", "原地顺时针旋转 90°", "原地逆时针旋转 90°"])
         await expect(name).to_have_value("保留我的工作流")
         await expect(page.locator("#workflow-steps")).to_contain_text("研发桌一")
         await expect(page.locator("#workflow-save")).to_be_disabled()
@@ -101,7 +99,7 @@ async def test_waypoint_change_updates_open_draft_and_invalidates_removed_target
         await page.locator("#workflow-confirm").click()
         await expect(page.locator("#workflow-save")).to_be_enabled()
         await ws.send(json.dumps({"type":"readiness", "map":"第二张地图"}))
-        await expect(target.locator("option")).to_have_count(0)
+        await expect(target.locator("option")).to_have_text(["原地顺时针旋转 90°", "原地逆时针旋转 90°"])
         await expect(page.locator("#workflow-save")).to_be_disabled()
         await expect(name).to_have_value("保留我的工作流")
 
@@ -294,20 +292,18 @@ async def test_pending_stream_cannot_restore_previous_customer(configuration, po
 
 
 async def test_robot_reconnect_publishes_matching_list_and_detail(configuration, postgres_store, tmp_path):
-    async with fleet_page(configuration, postgres_store, tmp_path) as (app, base, _, ws, page):
-        old_generation = await page.evaluate("fleetView.detail.robot.generation")
+    async with fleet_page(configuration, postgres_store, tmp_path) as (app, base, web, ws, page):
+        old_generation = (await web.get("/api/robot-agent/robots/test-binding")).json()["robot"]["generation"]
         async with delayed_subscription(page) as (arrived, release):
             await page.locator("#refresh-robot").click()
             await asyncio.wait_for(arrived.wait(), 5)
             await ws.close()
             async with robot_link(app, base):
                 release.set()
-                await page.wait_for_function("""old => {
-                    const row = fleetView?.robots.get('test-binding');
-                    return row?.generation > old && row.generation === fleetView.detail.robot.generation
-                        && row.generation === fleetView.detail.snapshot?.generation;
-                }""", arg=old_generation)
                 await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
+                detail = (await web.get("/api/robot-agent/robots/test-binding")).json()
+                assert detail["robot"]["generation"] > old_generation
+                assert detail["robot"]["generation"] == detail["snapshot"]["generation"]
 
 
 async def test_bad_report_only_affects_its_robot_and_recovers(configuration, postgres_store, tmp_path):
@@ -332,7 +328,6 @@ async def test_bad_report_only_affects_its_robot_and_recovers(configuration, pos
             assert await a.evaluate("node => window.rowA === node")
             await expect(page.locator("#robot-fields")).not_to_contain_text("已就绪")
             await expect(page.locator("#workflow-new")).to_be_disabled()
-            assert not await page.evaluate("fleetView.detail.availability.available")
             await other.send(json.dumps({"type":"readiness", "nav_server_ready":False}))
             await b.click()
             await expect(page.locator("#robot-fields")).to_contain_text("未就绪")
@@ -344,3 +339,29 @@ async def test_bad_report_only_affects_its_robot_and_recovers(configuration, pos
         await ws.send(json.dumps({"type":"readiness", "nav_server_ready":True}))
         await expect(page.locator("#robot-fields")).to_contain_text("已就绪")
         await expect(a).not_to_contain_text("上报资料有误")
+
+
+async def test_removed_selected_action_falls_back_to_remaining_action(configuration, postgres_store, tmp_path):
+    configuration["users"][0]["roles"] = ["maintainer"]
+    configuration["policy"]["actions"]["test-customer"]["vla_skill"] = "allow"
+    async with fleet_page(configuration, postgres_store, tmp_path, skills=("move_to", "vla_skill")) as (_, _, web, ws, page):
+        res = await web.post(
+            "/api/robot-agent/resources/capabilities/versions?binding_id=test-binding",
+            json={"entries": {"grasp": "抓取"}, "source_refs": ["ref"], "base_version": 0},
+        )
+        assert res.status_code == 201
+        await ws.send(json.dumps({"type": "readiness", "busy": False, "brain_skills": ["grasp"]}))
+        await page.locator("#workflow-new").click()
+        action = page.locator("#workflow-action")
+        target = page.locator("#workflow-target")
+        await expect(action.locator("option")).to_have_count(2)
+        await action.select_option("vla_skill")
+        await expect(target).to_have_value("grasp")
+        await ws.send(json.dumps({"type": "readiness", "brain_skills": []}))
+        await expect(action.locator("option")).to_have_count(1)
+        await expect(action).to_have_value("move_to")
+        await expect(target.locator("option")).to_have_text(["研发桌一", "原地顺时针旋转 90°", "原地逆时针旋转 90°"])
+        await expect(page.locator("#workflow-editor-status")).to_contain_text("原先选择的目标已不可用")
+        await target.select_option("研发桌一")
+        await expect(page.locator("#workflow-confirm")).to_be_enabled()
+

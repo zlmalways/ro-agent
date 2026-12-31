@@ -25,6 +25,7 @@ pytestmark = pytest.mark.integration
 
 async def test_pcm_segment_reuses_persisted_asr_task_and_idempotency(persisted_service, postgres_store):
     tasks, robot = persisted_service
+    tasks.policy.result = "require_confirmation"
     asr = ASRFixture()
     inputs = InputService(tasks, asr, max_audio_bytes=100000)
     voice = VoiceService(inputs=inputs, output=ForbiddenOutput(), allow_woken_audio=False,
@@ -45,7 +46,7 @@ async def test_pcm_segment_reuses_persisted_asr_task_and_idempotency(persisted_s
     # Keep the mainline admission boundary: a task ID is not proof of a completed plan.
     await tasks.schedule_pending("test-deployment", task_id=first["task_id"])
     planned = await tasks.get(TrustedContext("test-customer", "robot", "test-binding"), first["task_id"])
-    assert planned.state == "READY" and planned.plan_id
+    assert planned.state == "WAITING_APPROVAL" and planned.plan_id
     assert first["request_key"] == first["segment_id"] == segment.segment_id
     assert asr.calls == 1 and robot.sent == []
     assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
@@ -63,7 +64,6 @@ async def test_pcm_with_stats_enters_mainline_async_admission_and_queue(persiste
     app.state.robot.max_frame_bytes = 500000
     app.state.voice = VoiceService(inputs=app.state.inputs, output=ForbiddenOutput(), allow_woken_audio=False,
                                    max_audio_bytes=100000, allow_unwoken_pcm=True)
-    app.state.robot.on_result = app.state.voice.on_result
     app.state.pcm_segments = PcmSegmentService(PcmSegmentConfig(preroll_ms=0), vad_factory=LabelledVad)
     original = window(1000, 10) + window(0, 16)
     headers = {"x-robot-token": "test-robot-token"}
@@ -73,7 +73,7 @@ async def test_pcm_with_stats_enters_mainline_async_admission_and_queue(persiste
         async with connect(base + "/api/voice/robot/ws?robot_id=test-robot",
                            additional_headers=headers, proxy=None) as commands:
             assert json.loads(await asyncio.wait_for(commands.recv(), 3))["state"] == "ready"
-            await commands.send(json.dumps(HELLO))
+            await commands.send(json.dumps({**HELLO, "busy": False}))
             assert json.loads(await asyncio.wait_for(commands.recv(), 3))["channel"] == "command"
             async with connect(base + "/api/voice/robot/ws?robot_id=test-voice",
                                additional_headers=headers, proxy=None) as voice:
@@ -83,9 +83,14 @@ async def test_pcm_with_stats_enters_mainline_async_admission_and_queue(persiste
                     for chunk in (original[:1001], original[1001:]):
                         await voice.send(json.dumps({"type": "audio", "pcm_b64": base64.b64encode(chunk).decode()}))
                         await voice.send(json.dumps({"type": "stats", "audio_activated": True}))
-                    thinking, segment, accepted, idle = [
-                        json.loads(await asyncio.wait_for(voice.recv(), 3)) for _ in range(4)]
-                    assert thinking["state"] == "thinking" and idle["state"] == "idle"
+                    frames = []
+                    while len(frames) < 3:
+                        item = json.loads(await asyncio.wait_for(voice.recv(), 3))
+                        if item.get("type") in {"task_state", "task_finished"}:
+                            continue
+                        frames.append(item)
+                    thinking, segment, accepted = frames
+                    assert thinking["state"] == "thinking"
                     assert segment["received_chunks"] == 2 * (sentence + 1)
                     assert segment["received_pcm_bytes"] == len(original) * (sentence + 1)
                     with wave.open(io.BytesIO(base64.b64decode(segment["wav_b64"])), "rb") as wav:
@@ -101,8 +106,7 @@ async def test_pcm_with_stats_enters_mainline_async_admission_and_queue(persiste
                 await tasks.schedule_pending("test-deployment", task_id=admitted[0])
                 await tasks.schedule_pending("test-deployment", task_id=admitted[1])
                 first, second = [await tasks.get(context, task_id) for task_id in admitted]
-                assert first.state == "READY" and first.plan_id
+                assert first.state == "RUNNING" and first.plan_id
                 assert second.state == "QUEUED" and second.plan_id is None
-                assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
                 pong = await commands.ping()
                 await asyncio.wait_for(pong, 3)

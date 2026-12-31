@@ -1,3 +1,4 @@
+from tests.fixtures.submission import dispatch_ready
 """Admission must be durable and independent of model completion."""
 import asyncio
 
@@ -40,7 +41,7 @@ async def test_http_accepts_and_cancels_before_slow_model_returns(persisted_serv
         finally:
             release.set()
             await planning
-        await service._dispatch_pending(wait_for_send=True)
+        await dispatch_ready(service)
         final = await service.get(USER, accepted['task_id'])
         assert final.state == 'CANCELLED' and final.plan_id is None
         assert robot.sent == []
@@ -49,19 +50,18 @@ async def test_http_accepts_and_cancels_before_slow_model_returns(persisted_serv
 
 async def test_answer_is_saved_and_returns_before_replanning(persisted_service):
     service, _ = persisted_service
-    service.planner.value = {'outcome':'clarify','question':'去哪里？','required_slots':['location']}
-    task = await service.submit(USER, TaskInput('ask','web','请过去',''), 'ask')
+    service.planner.value = {'outcome': 'reply', 'text': '去哪里？'}
+    task = await service.submit(USER, TaskInput('ask', 'web', '请过去', ''), 'ask')
     await service.schedule_pending('test-deployment')
     asked = await service.get(USER, task.task_id)
-    assert asked.state == 'NEEDS_CLARIFICATION'
+    assert asked.state == 'REPLIED'
 
     async def must_not_run(*args):
-        raise AssertionError('answer must not wait for model')
+        raise AssertionError('message must not wait for model')
 
     service.planner.plan = must_not_run
-    answered = await service.answer(USER, asked.task_id, asked.clarification_id, '前台', asked.version, 'answer')
-    assert answered.state == 'RECEIVED'
-    async with service.store.unit_of_work(USER) as tx:
-        assert (await tx.load_task(task.task_id)).answers == ('前台',)
-    stopped = await service.cancel(USER, answered.task_id, answered.version, 'stop-answer')
+    followup = await service.message(USER, asked.task_id, TaskInput('ans', 'web', '前台', ''), 'answer')
+    assert followup.state in {'RECEIVED', 'PLANNING'}
+    stopped = await service.cancel(USER, followup.task_id, followup.version, 'stop-answer',
+                                   expected_turn_id=followup.turn_id)
     assert stopped.state == 'CANCELLED'

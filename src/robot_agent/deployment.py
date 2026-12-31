@@ -51,9 +51,11 @@ class PlatformServer(uvicorn.Server):
 
     async def shutdown(self, sockets=None):
         # Uvicorn waits for HTTP responses before it runs the app's lifespan cleanup.
-        store = self.config.app.state.service.store
-        store.fleet_updates.close()
-        store.task_updates.close()
+        service = getattr(self.config.app.state, "service", None)
+        store = getattr(service, "store", None)
+        if store is not None:
+            store.fleet_updates.close()
+            store.task_updates.close()
         await super().shutdown(sockets=sockets)
 
 
@@ -161,6 +163,8 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
             raise ValueError("each customer space must belong to one user account")
         secret = environment.get(row["token_env"], "")
         if secret:
+            if secret in users:
+                raise ValueError("duplicate user credential")
             users[secret] = {key: value for key, value in row.items() if key != "token_env"}
     bindings = set()
     missing_credentials = set()
@@ -176,7 +180,7 @@ def build_app(configuration, *, environment=None, asr_config=_ASR_NOT_LOADED):
             robots[secret] = {key: value for key, value in row.items() if key != "token_env"}
         else:
             missing_credentials.add(key)
-    identity = ConfiguredIdentity(users=users, robots=robots)
+    identity = ConfiguredIdentity(users=users, robots=robots, known_robot_bindings=bindings)
     policy_config = configuration.get("policy", {})
     policy = ConfiguredPolicy(identity, version=policy_config.get("version", ""), actions=policy_config.get("actions", {}),
                               approval_ttl_seconds=policy_config.get("approval_ttl_seconds"))

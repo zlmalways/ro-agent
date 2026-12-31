@@ -14,6 +14,12 @@ from robot_agent.domain.models import RobotApprovalSettings, RobotDetail, RobotS
 from robot_agent.domain.robot_report import REPORT_FIELDS, RobotReportError, brain_skill_id, validate_report_value
 
 
+_FRESHNESS_FIELDS = (
+    "busy", "map", "nav_server_ready", "waypoint_names",
+    "brain_server_ready", "brain_engine", "brain_skills",
+)
+
+
 def _validate_observations(observations):
     if not isinstance(observations, dict):
         raise RobotReportError("observations")
@@ -133,6 +139,8 @@ class Resources:
                     raise
                 unavailable.append(exc)
                 continue
+            if self._report_expired(snapshot.readiness_evidence, snapshot.generation, datetime.now(timezone.utc)):
+                continue
             if snapshot.generation == generation:
                 snapshots.append(snapshot)
         # Database reads yield control: a connection may have disappeared or been replaced.
@@ -156,6 +164,24 @@ class Resources:
                 raise DependencyUnavailable("ROBOT_ISOLATED", source="resources")
             return await self.snapshot_for_binding(tx, context, binding)
 
+    def _report_expired(self, observations, generation, now):
+        if not isinstance(observations, dict):
+            return False
+        timestamps = []
+        for field in _FRESHNESS_FIELDS:
+            evidence = observations.get(field)
+            if not isinstance(evidence, dict) or evidence.get("connection_generation") != generation:
+                continue
+            raw = evidence.get("received_at")
+            if isinstance(raw, str):
+                try:
+                    timestamps.append(datetime.fromisoformat(raw))
+                except ValueError:
+                    continue
+        if not timestamps:
+            return False
+        return (now - max(timestamps)).total_seconds() > self.freshness_seconds
+
     def _current_report(self, context, binding):
         if self.reported_state is None:
             return {}
@@ -175,7 +201,10 @@ class Resources:
             instant = datetime.fromisoformat(evidence["received_at"])
             return evidence.get("value") if 0 <= (now - instant).total_seconds() <= self.freshness_seconds else None
 
-        connected = observations.get("connected", {}).get("value") is True
+        connected_ev = observations.get("connected", {})
+        connected = (connected_ev.get("value") is True
+                     and connected_ev.get("connection_generation") == generation
+                     and not self._report_expired(observations, generation, now))
         declaration = observations.get("skills", {})
         skills = frozenset(declaration.get("value", ())) if connected and not binding["isolation_reason"] \
             and declaration.get("connection_generation") == generation else frozenset()
@@ -295,6 +324,8 @@ class Resources:
         connected = bool(observations) if self.reported_state is not None else (
             self.connected_robots is not None
             and self.connected_robots(context.customer_id).get(binding_id) == binding["connection_generation"])
+        if connected and self._report_expired(observations, binding["connection_generation"], datetime.now(timezone.utc)):
+            connected = False
         try:
             snapshot = await self._snapshot(context, binding, environment, capability, observations=observations)
             last_report = {key: value for key, value in snapshot.readiness_evidence.items() if key in REPORT_FIELDS}

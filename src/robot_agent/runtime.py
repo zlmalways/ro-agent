@@ -62,6 +62,10 @@ class RuntimeOwnership:
         self.query_lock = asyncio.Lock()
 
     async def acquire(self):
+        async with self.query_lock:
+            return await self._acquire_unlocked()
+
+    async def _acquire_unlocked(self):
         if self.attempted or self.disabled:
             return False
         self.attempted = True
@@ -76,7 +80,7 @@ class RuntimeOwnership:
                 raise OSError("deployment lock file was replaced")
             self.connection = await asyncpg.connect(self.dsn, server_settings={"search_path": self.schema})
             if not await self.connection.fetchval("SELECT pg_try_advisory_lock($1::bigint)", self.advisory_key):
-                await self.close()
+                await self._close_unlocked()
                 return False
             async with self.connection.transaction():
                 prior_host = await self.connection.fetchval("SELECT owner_host_id FROM ra_runtime_owner WHERE deployment_id=$1 FOR UPDATE",
@@ -90,7 +94,7 @@ class RuntimeOwnership:
             self.connection.add_termination_listener(lambda connection: self._disable())
             return True
         except _OWNERSHIP_ERRORS:
-            await self.close()
+            await self._close_unlocked()
             return False
 
     def _disable(self):
@@ -119,6 +123,10 @@ class RuntimeOwnership:
                 return False
 
     async def close(self):
+        async with self.query_lock:
+            await self._close_unlocked()
+
+    async def _close_unlocked(self):
         self.disabled = True
         connection, self.connection = self.connection, None
         try:
@@ -134,10 +142,11 @@ class RuntimeOwnership:
 
     async def reconnect(self):
         """Recreate the ownership connection after a database disconnect."""
-        await self.close()
-        self.disabled = False
-        self.attempted = False
-        return await self.acquire()
+        async with self.query_lock:
+            await self._close_unlocked()
+            self.disabled = False
+            self.attempted = False
+            return await self._acquire_unlocked()
 
 
 class Runtime:
@@ -206,6 +215,14 @@ class Runtime:
                     await self.service.expire_commands(self.deployment_id)
                     self.service.raise_background_error()
                     await self.service.schedule_and_dispatch(self.deployment_id)
+                    store = getattr(self.service, "store", None)
+                    if store is not None and not getattr(store, "write_available", True):
+                        self.error = "DATABASE_UNAVAILABLE"
+                        if await self._probe_database_after_disconnect():
+                            continue
+                        if self.owner is not None:
+                            self.owner._disable()
+                        return
                 except (DependencyUnavailable, PreflightBlocked) as exc:
                     self.error = type(exc).__name__
                     logging.getLogger(__name__).warning("runtime dependency unavailable: %s", exc.reason)
@@ -214,13 +231,13 @@ class Runtime:
                     if not is_storage_connection_error(exc):
                         logging.getLogger(__name__).exception(
                             "runtime operation failed without a database disconnect")
-                        continue
-                    self.error = "DATABASE_UNAVAILABLE"
-                    if await self._probe_database_after_disconnect():
-                        continue
-                    if self.owner is not None:
-                        self.owner._disable()
-                    return
+                    else:
+                        self.error = "DATABASE_UNAVAILABLE"
+                        if await self._probe_database_after_disconnect():
+                            continue
+                        if self.owner is not None:
+                            self.owner._disable()
+                        return
                 except Exception:
                     self.error = "BACKGROUND_WORK_FAILED"
                     logging.getLogger(__name__).exception("runtime work failed")

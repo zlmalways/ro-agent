@@ -8,7 +8,7 @@ from tests.api.test_tasks import api_app
 @pytest.mark.integration
 async def test_history_scopes_orders_and_pages(persisted_service):
     service, _ = persisted_service
-    service.planner.value = {"outcome": "clarify", "question": "Which table?", "required_slots": ["location"]}
+    service.planner.value = {"outcome": "reply", "text": "Which table?"}
     app = api_app(service)
     users = {key: {"customer_id": tenant, "actor_id": actor, "roles": ["user"]}
              for key, tenant, actor in [("mine", "test-customer", "one"), ("peer", "test-customer", "two"),
@@ -30,7 +30,7 @@ async def test_history_scopes_orders_and_pages(persisted_service):
         second = await client.get(path, params={"limit": 1, "before": body["next_before"]}, headers=headers)
         assert [row["goal_text"] for row in second.json()["tasks"]] == ["goal 0"]
         assert second.json()["next_before"] is None
-        assert body["state_counts"] == second.json()["state_counts"] == {"NEEDS_CLARIFICATION": 2}
+        assert body["state_counts"] == second.json()["state_counts"] == {"REPLIED": 2}
         empty = await client.get(path, params={"before": 1}, headers=headers)
         assert empty.json()["tasks"] == []
         assert empty.json()["state_counts"] == body["state_counts"]

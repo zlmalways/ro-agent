@@ -10,7 +10,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     exit 0
 fi
 export RO_AGENT_PREPARE_PROFILE
-RO_AGENT_PREPARE_PROFILE="$(cygpath -w "$source_dir/config/formal-runtime.local.json")"
+RO_AGENT_PREPARE_PROFILE="$(cygpath -w "$source_dir/config/prod-runtime.json")"
 python_path="$(powershell.exe -NoLogo -NoProfile -NonInteractive -Command '
     $ErrorActionPreference = "Stop"
     $profile = Get-Content -LiteralPath $env:RO_AGENT_PREPARE_PROFILE -Raw -Encoding UTF8 | ConvertFrom-Json

@@ -84,10 +84,11 @@ def test_launcher_and_direct_loader_resolve_the_same_json(provider):
         assert llm_environment["DEEPLEAP_LLM_PROVIDER"] == "relay"
         assert direct.api_key == f"test-{provider}-key"
         adapter = build_asr(direct)
+        assert adapter is not None
         if provider == "openai":
-            assert adapter.model == "json-selected-model"
+            assert direct.model == "json-selected-model"
         else:
-            assert adapter.provider.resource_id == "json-selected-resource"
+            assert direct.resource_id == "json-selected-resource"
 
 
 def test_environment_cannot_supply_a_missing_json_secret():

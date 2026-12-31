@@ -6,6 +6,7 @@ import json
 import struct
 from uuid import uuid4
 import wave
+import zlib
 
 import httpx
 from websockets.asyncio.client import connect
@@ -134,6 +135,10 @@ class DoubaoStream:
                             await ws.send(seed_frame(2, pcm[offset:offset + chunk_size]))
                         await ws.send(seed_frame(2, b"", last=True))
                         return await reader
+                    except WebSocketException:
+                        if reader.done() and not reader.cancelled() and reader.exception() is not None:
+                            raise reader.exception()
+                        raise
                     finally:
                         if not reader.done():
                             reader.cancel()
@@ -141,6 +146,8 @@ class DoubaoStream:
                                 await reader
                             except asyncio.CancelledError:
                                 pass
+                        elif not reader.cancelled():
+                            reader.exception()
         except (TimeoutError, OSError, WebSocketException) as exc:
             raise DependencyUnavailable("ASR_UNAVAILABLE") from exc
 
@@ -161,13 +168,25 @@ class DoubaoStream:
                 raise DependencyUnavailable("ASR_PROVIDER_ERROR")
             payload = raw[offset + 4:]
             if raw[2] & 15 == 1:
-                with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
-                    payload = stream.read(self.max_response_bytes + 1)
+                try:
+                    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
+                        payload = stream.read(self.max_response_bytes + 1)
+                except (EOFError, OSError, zlib.error) as exc:
+                    raise DependencyUnavailable("ASR_INVALID_RESPONSE") from exc
             if len(payload) > self.max_response_bytes:
                 raise DependencyUnavailable("ASR_RESPONSE_TOO_LARGE")
-            value = json.loads(payload) if payload and raw[2] >> 4 == 1 else {}
+            if payload and raw[2] >> 4 == 1:
+                try:
+                    value = json.loads(payload)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise DependencyUnavailable("ASR_INVALID_RESPONSE") from exc
+                if not isinstance(value, dict):
+                    raise DependencyUnavailable("ASR_INVALID_RESPONSE")
+            else:
+                value = {}
             if flags in (2, 3) or value.get("is_last_package"):
-                text = value.get("result", {}).get("text", "")
+                result_obj = value.get("result")
+                text = result_obj.get("text", "") if isinstance(result_obj, dict) else ""
                 if not isinstance(text, str) or not text.strip():
                     raise PlanError("ASR_EMPTY")
                 return Transcript(text.strip(), "doubao:" + reference)

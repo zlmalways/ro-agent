@@ -180,7 +180,7 @@ async def run_case(name, fixture, output_root, base_config, runtime):
 
 async def main(args):
     runtime = json.loads((TEST / "local-runtime.json").read_text(encoding="utf-8-sig"))
-    base_config = json.loads((ROOT / "config/dev.local.json").read_text(encoding="utf-8-sig"))
+    base_config = json.loads((ROOT / "config/prod.json").read_text(encoding="utf-8-sig"))
     require(runtime["http"]["port"] == 18764 and runtime["postgresql"]["port"] == 55440,
             "This verification only targets the approved test ports")
     require(not listening(18764), "18764 is occupied; stop the identified test instance first")

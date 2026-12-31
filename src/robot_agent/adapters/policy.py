@@ -35,6 +35,8 @@ class ConfiguredPolicy:
             return True
         if context.actor_kind != "user" or owner.actor_kind != "robot":
             return False
+        if hasattr(self.identity, "owns_robot"):
+            return self.identity.owns_robot(owner.customer_id, owner.actor_id)
         robot = TrustedContext(owner.customer_id, "robot", owner.actor_id)
         return self.identity.current_actor(robot) is not None
 

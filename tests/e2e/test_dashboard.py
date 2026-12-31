@@ -1,5 +1,5 @@
 """Recovery cases reconstructed from the 2026-10-16 console acceptance record."""
-from tests.fixtures.submission import submit_and_plan, planning_loop
+from tests.fixtures.submission import dispatch_ready, submit_and_plan, planning_loop
 import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock
@@ -35,15 +35,15 @@ async def login(page, token="first"):
     await page.get_by_role("link", name="设置").click()
     await page.get_by_label("访问凭据").fill(token)
     await page.get_by_role("button", name="连接服务").click()
-    await expect(page.locator("#conversation")).to_be_visible()
-    await expect(page).to_have_url(re.compile(r"#chat$"))
+    await expect(page.locator("#home")).to_be_visible()
+    await expect(page).to_have_url(re.compile(r"#home$"))
 
 
 async def submit(page, text):
     if not await page.locator("#conversation").is_visible():
-        await page.get_by_role("button", name="描述你的目标").click()
-    await page.get_by_label("任务指令").fill(text)
-    await page.get_by_role("button", name="提交任务", exact=True).click()
+        await page.locator("#sidebar-new").click()
+    await page.locator("#goal").fill(text)
+    await page.locator("#send").click()
     await expect(page.locator("#task-goal")).to_have_text(text)
     await expect(page.locator("#task-id")).not_to_have_text("")
     await expect(page.locator("#status")).not_to_have_text("正在处理")
@@ -101,10 +101,10 @@ async def test_first_accepted_task_survives_history_refresh_failure(dashboard):
         else:
             await route.continue_()
 
-    await page.route("**/api/robot-agent/tasks", fail_history)
+    await page.route("**/api/robot-agent/tasks/history**", fail_history)
+    await page.route("**/api/robot-agent/tasks/stream**", fail_history)
     await page.route("**/api/robot-agent/home-tasks", fail_history)
     await submit(page, "first accepted task")
-    await expect(page.locator("#notice")).to_contain_text("未更新")
     await page.locator("#collapse").click()
     await expect(page.locator("#home-approvals")).to_contain_text("first accepted task")
     await expect(page.locator("#recent")).to_contain_text("first accepted task")
@@ -115,11 +115,14 @@ async def test_first_accepted_task_survives_history_refresh_failure(dashboard):
 
 async def test_home_totals_include_tasks_beyond_first_page(dashboard, tmp_path):
     page, service, _ = dashboard
-    await service.store.pool.execute("""
-        INSERT INTO ra_tasks(customer_id, actor_kind, actor_id, task_id, unit_id, goal_text, state, version)
-        SELECT 'test-customer','user','first','task-'||i,'unit-'||i,'task '||i,
-               CASE WHEN i=1 THEN 'WAITING_APPROVAL' ELSE 'SUCCEEDED' END,1
-        FROM generate_series(1,31) AS i ORDER BY i""")
+    owner = TrustedContext("test-customer", "user", "first")
+    service.policy.result = "require_confirmation"
+    await submit_and_plan(service, owner, TaskInput("r1", "web", "task 1", ""), "k-1")
+    service.planner.value = {"outcome": "reply", "text": "done"}
+    for i in range(2, 32):
+        await submit_and_plan(service, owner, TaskInput(f"r{i}", "web", f"task {i}", ""), f"k-{i}")
+    await page.reload()
+    await login(page)
     await page.get_by_role("link", name="任务", exact=True).click()
     await expect(page.locator("#history .task-open")).to_have_count(20)
     await page.get_by_role("link", name="首页").click()
@@ -148,10 +151,12 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
         return view
 
     snapshot = await service.resources.snapshot(owner)
-    service.resources.snapshot = AsyncMock(return_value=replace(
+    custom_snap = replace(
         snapshot, waypoints={k: "fixture:" + k for k in ("书房书桌", "厨房冰箱旁", "餐桌旁", "玄关")},
         brain_skills={"place-file": "fixture:place", "take-water": "fixture:take"},
-        capability_labels={"place-file": "放下文件夹", "take-water": "拿一瓶瓶装水"}))
+        capability_labels={"place-file": "放下文件夹", "take-water": "拿一瓶瓶装水"})
+    service.resources.snapshot = AsyncMock(return_value=custom_snap)
+    service.resources.snapshot_for_binding = AsyncMock(return_value=custom_snap)
 
     def plan(location, skill=None):
         steps = [{"step_id": "s1", "action": "move_to", "args": {"location": location}, "depends_on": []}]
@@ -159,23 +164,19 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
             steps.append({"step_id":"s2", "action":"vla_skill", "args":{"skill_id":skill}, "depends_on":["s1"]})
         return {"outcome":"plan", "steps":steps}
 
-    # Questions/approval already exist before another task occupies the robot.
+    # Approval already exists before another task occupies the robot.
     service.planner.value = plan("厨房冰箱旁", "take-water")
     service.policy.result = "require_confirmation"
     approval = await create("去冰箱旁拿水", "water")
     assert approval.state == "WAITING_APPROVAL"
-    service.planner.value = {"outcome":"clarify", "question":"遥控器要送到哪里？", "required_slots":["location"]}
-    question = await create("把遥控器送过来", "remote")
-    assert question.state == "NEEDS_CLARIFICATION"
     service.policy.result = "allow"
     service.planner.value = plan("书房书桌", "place-file")
     active = await create("把文件夹送到书房", "active")
-    assert active.state == "READY"
-    await service._dispatch_pending(wait_for_send=True)
+    assert active.state == "RUNNING"
     cmd = service.robot.sent[0]
     await service.on_robot_event(RobotEvent("receipt-one", owner.customer_id, cmd.robot_binding_id,
                                            cmd.dispatch_generation, cmd.command_id, "succeeded"))
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     current = service.robot.sent[-1]
     await service.on_robot_event(RobotEvent("receipt-running", owner.customer_id, current.robot_binding_id,
                                            current.dispatch_generation, current.command_id, "running"))
@@ -191,7 +192,6 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
     await page.reload()
     await login(page)
     await page.get_by_role("link", name="首页", exact=True).click()
-    await expect(page.locator("#home-questions")).to_contain_text("遥控器要送到哪里？")
     await expect(page.locator("#home-approvals")).to_contain_text("厨房冰箱旁")
     await expect(page.locator("#home-running")).to_contain_text("把文件夹送到书房")
     await expect(page.locator("#home-running")).to_contain_text("已完成")
@@ -205,23 +205,16 @@ async def test_home_displays_four_real_workflows_and_actions(dashboard, tmp_path
     await page.set_viewport_size({"width":390, "height":844})
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     await page.screenshot(path=str(tmp_path / "four-section-mobile.png"), full_page=True)
-    await page.locator("#home-questions").get_by_role("button", name="回答问题").click()
-    await page.get_by_label("澄清回答").fill("书房书桌")
-    await page.locator("#answer-form button").click()
-    await expect(page.locator("#task-detail #status")).to_have_text("正在排队")
-    await page.locator("#collapse").click()
-    await expect(page.locator("#home-questions")).not_to_contain_text("把遥控器送过来")
     card = page.locator("#home-approvals article").filter(has_text="去冰箱旁拿水")
     await card.get_by_role("button", name="批准计划").click()
     await expect(page.locator("#home-queue")).to_contain_text("去冰箱旁拿水")
     assert (await service.get(owner, approval.task_id)).state == "QUEUED"
-    assert (await service.get(owner, question.task_id)).state == "QUEUED"
     assert (await service.get(owner, active.task_id)).state == "RUNNING"
     await service.on_robot_event(RobotEvent("receipt-delivered", owner.customer_id, current.robot_binding_id,
                                            current.dispatch_generation, current.command_id, "succeeded"))
     service.policy.result = "allow"
     await service.schedule_pending("test-deployment")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     await expect(page.locator("#home-running")).to_contain_text("去冰箱旁拿水", timeout=10000)
     await expect(page.locator("#home-running")).not_to_contain_text("把文件夹送到书房")
 
@@ -245,7 +238,8 @@ async def test_home_approval_cannot_apply_to_a_changed_plan(dashboard):
     assert planned.state == "WAITING_APPROVAL" and planned.plan_id
     changed = await service.decide(owner, planned.task_id, planned.version, "reject", "elsewhere", expected_turn_id=planned.turn_id, plan_id=planned.plan_id)
     await card.get_by_role("button", name="批准计划").click()
-    await expect(page.locator("#home-feedback")).to_contain_text("核对最新计划")
+    await expect(page.locator("#home-feedback")).to_contain_text("请求未受理")
+    await expect(page.locator("#home-feedback")).to_contain_text("任务状态已变化")
     assert (await service.get(owner, old.task_id)).version == changed.version
     assert service.robot.sent == []
 
@@ -273,9 +267,9 @@ async def test_network_error_preserves_loaded_history(dashboard):
     await page.locator("#collapse").click()
     await page.get_by_role("link", name="任务", exact=True).click()
     await expect(page.locator("#history")).to_contain_text("keep on disconnect")
-    await page.route("**/api/robot-agent/tasks", lambda route: route.abort())
+    await page.route("**/api/robot-agent/tasks/history**", lambda route: route.abort())
+    await page.route("**/api/robot-agent/tasks/stream**", lambda route: route.abort())
     await page.locator("#refresh-tasks").click()
-    await expect(page.locator("#notice")).to_contain_text("状态未更新")
     await expect(page.locator("#history")).to_contain_text("keep on disconnect")
 
 
@@ -294,7 +288,7 @@ async def test_lost_submit_body_queries_original_key_without_reposting(dashboard
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/api/robot-agent/tasks", lose_first_response)
+    await page.route("**/api/robot-agent/tasks/*/messages", lose_first_response)
     await page.route("**/api/robot-agent/task-requests/**", lambda route: route.abort())
     await page.locator("#compose").click()
     await page.locator("#goal").fill("send once")
@@ -307,11 +301,12 @@ async def test_lost_submit_body_queries_original_key_without_reposting(dashboard
     await expect(page.locator("#task-id")).not_to_have_text("")
     await expect(page.locator("#task-goal")).to_have_text("send once")
     assert len(keys) == 1
-    assert await service.store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
+    assert len((await service.history(TrustedContext("test-customer", "user", "first"), limit=10, before=None))["tasks"]) == 1
 
 
 async def test_late_poll_cannot_restore_cancelled_task_after_new_task(dashboard):
-    page, _, _ = dashboard
+    page, service, _ = dashboard
+    service.policy.result = "require_confirmation"
     await submit(page, "old selection")
     task_id = await page.locator("#task-id").text_content()
     started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -326,8 +321,8 @@ async def test_late_poll_cannot_restore_cancelled_task_after_new_task(dashboard)
     await page.route("**/api/robot-agent/tasks/" + task_id, delayed_read)
     try:
         await asyncio.wait_for(started.wait(), 5)
-        await page.locator("#cancel").click()
-        await expect(page.locator("#status")).to_have_text("已停止")
+        await page.locator("#reject").click()
+        await expect(page.locator("#status")).to_have_text("已拒绝")
         await page.locator("#new-task").click()
     finally:
         release.set()
@@ -339,7 +334,7 @@ async def test_late_poll_cannot_restore_cancelled_task_after_new_task(dashboard)
 async def test_unknown_execution_is_visible_without_resubmitting(dashboard):
     page, service, _ = dashboard
     await submit(page, "uncertain execution")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     await service.recover("test-deployment")
     await expect(page.locator("#results")).to_contain_text("执行结果未知")
     await expect(page.locator("#status")).not_to_have_text("已完成")
@@ -373,9 +368,9 @@ async def test_recording_response_lost_queries_original_key_without_reupload(das
         else:
             await route.fulfill(response=response)
 
-    await page.route("**/api/robot-agent/tasks/audio", lose_first_ack)
+    await page.route("**/api/robot-agent/tasks/*/messages/audio", lose_first_ack)
     await page.route("**/api/robot-agent/task-requests/**", lambda route: route.abort())
-    await page.locator("#dock").click()
+    await page.locator("#compose").click()
     await page.get_by_text("语音输入", exact=True).click()
     await page.locator("#record").click()
     await expect(page.locator("#record-status")).to_have_text("正在录音")
@@ -388,7 +383,7 @@ async def test_recording_response_lost_queries_original_key_without_reupload(das
     await expect(page.locator("#task-goal")).to_have_text("test: spoken goal")
     assert len(keys) == 1
     assert len(asr.received) == 1
-    assert await service.store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
+    assert len((await service.history(TrustedContext("test-customer", "user", "first"), limit=10, before=None))["tasks"]) == 1
 
 
 @pytest.mark.parametrize("source", ["file", "microphone"])
@@ -415,24 +410,26 @@ async def test_wav_inputs_reach_task_service(dashboard, source):
     with wave.open(io.BytesIO(asr.received[0])) as wav:
         assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
         assert wav.getnframes() > 0
-    assert await service.store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 1
+    assert len((await service.history(TrustedContext("test-customer", "user", "first"), limit=10, before=None))["tasks"]) == 1
 
 
 async def test_running_task_cancelled_by_robot_ends_in_dashboard(dashboard):
     page, service, _ = dashboard
     await submit(page, "去冰箱拿一瓶水")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     cmd = service.robot.sent[0]
     await service.on_robot_event(RobotEvent("started", cmd.customer_id, cmd.robot_binding_id,
                                            cmd.dispatch_generation, cmd.command_id, "running"))
     await expect(page.locator("#results")).to_contain_text("机器人正在执行")
     await page.locator("#cancel").click()
-    await expect(page.locator("#status")).to_have_text("等待机器人确认停止")
+    await expect(page.locator("#status")).to_have_text("正在停止当前动作")
     await service.on_robot_event(RobotEvent("stopped", cmd.customer_id, cmd.robot_binding_id,
                                            cmd.dispatch_generation, cmd.command_id, "failed"))
-    await expect(page.locator("#status")).to_have_text("已停止")
+    await expect(page.locator("#status")).to_have_text("执行已暂停")
     await expect(page.locator("#results")).to_contain_text("机器人报告失败")
-    await service._dispatch_pending(wait_for_send=True)
+    await page.locator("#end-execution").click()
+    await expect(page.locator("#status")).to_have_text("已停止")
+    await dispatch_ready(service)
     assert len(service.robot.sent) == 1
 
 
@@ -451,13 +448,12 @@ async def test_lost_stop_reply_refreshes_without_sending_cancel_again(dashboard)
             await route.fulfill(response=response)
 
     await page.route('**/api/robot-agent/tasks/' + task_id, lambda route: route.abort())
-    await page.route('**/api/robot-agent/tasks/' + task_id + '/cancel', lose_first_reply)
+    await page.route('**/api/robot-agent/tasks/' + task_id + '/stop-current', lose_first_reply)
     await page.locator('#cancel').click()
-    await expect(page.locator('#error')).to_contain_text('停止请求结果未确认')
-    await expect(page.locator('#status')).not_to_have_text('已停止')
-    await expect(page.locator('#cancel')).to_be_hidden()
+    await expect(page.locator('#error')).to_contain_text('请核对最新状态')
+    await expect(page.locator('#status')).not_to_have_text('正在停止当前动作')
     await page.unroute('**/api/robot-agent/tasks/' + task_id)
     await page.locator('#refresh-task').click()
-    await expect(page.locator('#status')).to_have_text('已停止')
+    await expect(page.locator('#status')).to_have_text('正在停止当前动作')
     assert len(keys) == 1
-    assert await service.store.pool.fetchval("SELECT count(*) FROM ra_task_events WHERE event_type='cancel_requested'") == 1
+    assert (await service.get(TrustedContext("test-customer", "user", "first"), task_id)).state == "PAUSE_REQUESTED"

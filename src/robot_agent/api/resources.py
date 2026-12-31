@@ -68,6 +68,8 @@ async def put_resource(kind: str, body: ResourceInput, request: Request, binding
     context = await web_context(request)
     try:
         resources = request.app.state.resources
+        if resources is None:
+            raise HTTPException(503, "RESOURCES_UNAVAILABLE")
         binding_id = binding_id if binding_id is not None else await resources.binding_for(context)
         return await resources.put(context, binding_id, resource_kind(kind), body.entries, tuple(body.source_refs),
                                    base_version=body.base_version)
@@ -94,6 +96,8 @@ async def get_snapshot(request: Request, binding_id: str | None = None):
 async def get_resource(kind: str, request: Request, binding_id: str | None = None):
     context = await web_context(request)
     try:
+        if request.app.state.resources is None:
+            raise HTTPException(503, "RESOURCES_UNAVAILABLE")
         return await request.app.state.resources.read(context, resource_kind(kind), binding_id)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None

@@ -60,8 +60,12 @@ def resolve_pause(task, *, resume=False):
     if next_id and not resume:
         return replace(task, state="PAUSED", reason_code="")
 
-    skipped = task.skipped_steps
     step = task.pause_step_id
+    if not next_id and step and step not in task.completed:
+        return replace(task, pause_step_id="", pause_command_id="", pause_result=None,
+                       state="CANCELLED", reason_code="", cancel_requested=True)
+
+    skipped = task.skipped_steps
     if step and step not in task.completed and step not in skipped:
         skipped += (step,)
     resolved = replace(task, skipped_steps=skipped, pause_step_id="", pause_command_id="",

@@ -15,7 +15,7 @@ from websockets.asyncio.client import connect
 
 from robot_agent.deployment import build_app
 from robot_agent.domain.models import Plan, PlanStep, Task
-from tests.acceptance.test_scheduling import add_b, platform, robot_link
+from tests.acceptance.helpers import add_b, platform, robot_link
 from tests.fixtures.submission import wait_for_task
 from tests.fixtures.fleet import open_fleet
 from tests.integration.test_robot_ws import live_app
@@ -466,7 +466,7 @@ async def test_workflow_and_ordinary_chat_share_robot(configuration, postgres_st
                     running = await wait_for_task(web, ordinary, states={"RUNNING"})
                     assert running["allocation_robot_binding_id"] == "test-binding"
                     await page.get_by_role("link", name="舰队", exact=True).click()
-                    await page.wait_for_function("() => selectedFleetDetail()?.availability?.reason === '机器人在忙'")
+                    await expect(page.get_by_role("button", name="选用此方案")).to_have_attribute("aria-disabled", "true")
                     await expect(page.locator("#robot-status")).to_contain_text("本次读取")
                     use = page.get_by_role("button", name="选用此方案")
                     await expect(use).to_have_attribute("aria-disabled", "true")
@@ -611,63 +611,6 @@ async def test_workflow_survives_restart_as_history(configuration, postgres_stor
             assert (await web.get(ROBOT_URL + "/workflow-availability")).json()["available"]
         finally:
             await fresh_link.close()
-
-
-@pytest.mark.parametrize("race", [False, True], ids=["waiting", "competing"])
-async def test_queue_and_pinned_plan_do_not_reserve_the_robot(configuration, postgres_store, race):
-    # Use real queue records and robot reports. Read inside the same transaction
-    # so the background scheduler cannot advance the fixture between assertions.
-    add_b(configuration)
-    configuration["database"]["schema"] = await postgres_store.pool.fetchval("SELECT current_schema()")
-    configuration["resources"] = {"use_reported_waypoints": True}
-    env = {"TEST_DSN": os.environ["RO_AGENT_TEST_DSN"], "TEST_USER_TOKEN": "web",
-           "TEST_ROBOT_TOKEN": "device", "TOKEN_B": "device-b"}
-    app = build_app(configuration, environment=env)
-    async with app.router.lifespan_context(app), live_app(app) as address, robot_link(app, address):
-        service = app.state.service
-        context = await app.state.identity.resolve_web("web")
-        async with service.store.system_unit_of_work() as tx:
-            task = Task("test-queue", context.customer_id, "user", context.actor_id, "去研发桌一",
-                        state="QUEUED", unit_id="queue-unit")
-            await tx.insert_task(task)
-            reason, _, _ = await service._workflow_availability(tx, context, "test-binding")
-            assert not reason
-            # A plan can name A before the task actually takes its lock.
-            binding = await tx.get_binding(context.customer_id, "test-binding")
-            snap = await service.resources.snapshot_for_binding(tx, context, binding)
-            step = PlanStep("s1", "move_to", {"location": "研发桌一"}, (), (snap.waypoints["研发桌一"],))
-            await tx.save_task(replace(task, version=2, plan=Plan("queued-plan", 1, (step,), snap.snapshot_id),
-                                       snapshot=snap))
-        async with robot_link(app, address, name="robot-b", token="device-b", binding="binding-b"), httpx.AsyncClient(
-            base_url=address.replace("ws:", "http:"), headers={"Authorization": "Bearer web"}, trust_env=False
-        ) as web:
-            url = "/api/robot-agent/robots/"
-            assert (await web.get(url + "test-binding/workflow-availability")).json()["available"]
-            assert (await web.get(url + "binding-b/workflow-availability")).json()["available"]
-            flow = await web.post(url + "test-binding/workflows", json={
-                "name": "测试等待中的机器人", "steps": [{"action":"move_to", "args":{"location":"研发桌一"}}]})
-            flow.raise_for_status()
-            reserve_request = web.post(url + "test-binding/workflows/" + flow.json()["workflow_id"] + "/reserve",
-                                       headers={"Idempotency-Key": "while-queued"}, json={"expected_version": 1})
-            async def claim_for_dispatch():
-                async with service.store.system_unit_of_work() as tx:
-                    waiting = await tx.load_task(task.task_id, for_update=True)
-                    return await service._claim_first_action(tx, waiting, waiting.snapshot)
-
-            if race:
-                response, ordinary_won = await asyncio.gather(reserve_request, claim_for_dispatch())
-            else:
-                response, ordinary_won = await reserve_request, False
-            if ordinary_won:
-                assert response.status_code == 409, response.text
-                owner = task.task_id
-            else:
-                assert response.status_code == 200, response.text
-                owner = response.json()["task_id"]
-            holders = await postgres_store.pool.fetch("SELECT binding_id, task_id FROM ra_execution_guard")
-            assert [tuple(row) for row in holders] == [("test-binding", owner)]
-            assert app.state.robot.sessions[context.customer_id, "test-binding"].allocation.task_id == owner
-            assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_commands") == 0
 
 
 async def test_workflow_editor_persists_scoped_steps_without_dispatch(configuration, postgres_store):

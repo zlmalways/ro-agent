@@ -13,33 +13,111 @@ from robot_agent.domain.models import ActionCatalog, CandidatePlan, ConflictErro
 class MemoryTestStore:
     def __init__(self):
         self.tasks = {}
+        self.conversations = {}
+        self.messages = {}
         self.request_keys = {}
         self.slots = {}
         self.deployment_id = "test-deployment"
         self.events = []
         self.decisions = []
         self.robot_events = {}
+        self.context = None
         self.lock = asyncio.Lock()
 
     @asynccontextmanager
     async def unit_of_work(self, context):
         async with self.lock:
-            backup = deepcopy((self.tasks, self.request_keys, self.slots, self.events, self.decisions, self.robot_events))
+            backup = deepcopy((self.tasks, self.conversations, self.messages, self.request_keys,
+                               self.slots, self.events, self.decisions, self.robot_events))
+            prev_context = self.context
+            self.context = context
             with ExitStack() as rollback:
                 committed = ExitStack()
                 self.on_rollback, self.on_commit = rollback.callback, committed.callback
                 try:
                     yield self
                 except BaseException:
-                    self.tasks, self.request_keys, self.slots, self.events, self.decisions, self.robot_events = backup
+                    (self.tasks, self.conversations, self.messages, self.request_keys,
+                     self.slots, self.events, self.decisions, self.robot_events) = backup
                     raise
+                finally:
+                    self.context = prev_context
                 rollback.pop_all()
                 committed.close()
 
     def system_unit_of_work(self):
         return self.unit_of_work(None)
 
+    async def create_conversation(self, customer_id, conversation_id, actor_kind, actor_id):
+        self.conversations.setdefault(
+            (customer_id, conversation_id),
+            {"customer_id": customer_id, "conversation_id": conversation_id,
+             "actor_kind": actor_kind, "actor_id": actor_id},
+        )
+
+    async def get_conversation(self, conversation_id, *, for_update=False, actor_scope=True):
+        for (cid, conv_id), row in self.conversations.items():
+            if conv_id == conversation_id:
+                if self.context is not None and cid != self.context.customer_id:
+                    continue
+                return deepcopy(row)
+        return None
+
+    async def conversation_task(self, conversation_id, *, for_update=False, actor_scope=True, allow_empty=False):
+        matching = [t for t in self.tasks.values()
+                    if (t.conversation_id or t.task_id) == conversation_id
+                    and (self.context is None or t.customer_id == self.context.customer_id)]
+        if matching:
+            latest = max(matching, key=lambda t: t.turn_seq or 1)
+            return deepcopy(latest)
+        if allow_empty:
+            return None
+        from robot_agent.domain.models import NotFoundError
+        raise NotFoundError("object not found")
+
+    async def task_visible(self, task_id):
+        if self.context is None:
+            return True
+        conv = await self.get_conversation(task_id)
+        if conv is not None:
+            return conv["customer_id"] == self.context.customer_id
+        task = self.tasks.get(task_id)
+        return task is not None and task.customer_id == self.context.customer_id
+
+    async def conversation_turns(self, customer_id, conversation_id):
+        return [deepcopy(t) for t in self.tasks.values()
+                if t.customer_id == customer_id and (t.conversation_id or t.task_id) == conversation_id]
+
+    async def conversation_messages(self, first, second=None):
+        if second is None:
+            conversation_id = first
+            customer_id = self.context.customer_id if self.context is not None else None
+            if customer_id is not None:
+                return deepcopy(self.messages.get((customer_id, conversation_id), []))
+            for (_, conv_id), bucket in self.messages.items():
+                if conv_id == conversation_id:
+                    return deepcopy(bucket)
+            return []
+        return deepcopy(self.messages.get((first, second), []))
+
+    async def append_message(self, customer_id, conversation_id, turn_id, role, message_kind, content, *,
+                             request_key=None, message_id=None):
+        bucket = self.messages.setdefault((customer_id, conversation_id), [])
+        message_id = message_id or str(uuid4())
+        if any(m["message_id"] == message_id for m in bucket):
+            return message_id
+        bucket.append({
+            "message_id": message_id, "turn_id": turn_id, "seq": len(bucket) + 1,
+            "role": role, "message_kind": message_kind, "content": content, "request_key": request_key,
+        })
+        return message_id
+
+    async def mark_llm_output_invalid(self, customer_id, llm_call_id, task_id):
+        pass
+
     async def insert_task(self, task):
+        conv_id = task.conversation_id or task.task_id
+        await self.create_conversation(task.customer_id, conv_id, task.actor_kind, task.actor_id)
         self.tasks[task.task_id] = deepcopy(task)
 
     async def load_task(self, task_id, *, for_update=False, actor_scope=True, live_task=None):
@@ -69,7 +147,8 @@ class MemoryTestStore:
     async def get_binding(self, customer_id, binding_id, *, for_update=False):
         if customer_id == "test-customer" and binding_id == "test-binding":
             return {"customer_id": customer_id, "binding_id": binding_id, "enabled": True,
-                    "isolation_reason": "", "connection_generation": 1}
+                    "isolation_reason": "", "connection_generation": 1,
+                    "approval_bypass": False, "approval_bypass_version": 0}
         return None
 
     async def record_diagnostic(self, binding, generation, event_id, frame):
@@ -214,6 +293,11 @@ class TestResources:
     async def robot_detail(self, context, binding_id):
         from robot_agent.domain.models import RobotDetail
         return RobotDetail((await self.list_robots(context))[0], await self.snapshot(context, binding_id), {}, None, None)
+
+    async def fleet_details(self, tx, context, binding_ids=None):
+        if binding_ids is not None and "test-binding" not in binding_ids:
+            return []
+        return [await self.robot_detail(context, "test-binding")]
 
     async def online_robot_details(self, context):
         return [await self.snapshot(context)]

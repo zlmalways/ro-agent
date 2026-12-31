@@ -53,7 +53,7 @@ def source_files(source):
         files[name] = path.read_bytes()
     # These two ignored local files contain configuration and credential paths,
     # not credential values. Runtime data/keys/virtual environments are excluded.
-    profile_name = "config/formal-runtime.local.json"
+    profile_name = "config/prod-runtime.json"
     profile = json.loads((source / profile_name).read_text(encoding="utf-8-sig"))
     application = Path(profile["application_config"])
     require(not application.is_absolute(), "正式 application_config 必须相对配置文件，才能随发布副本移动。")
@@ -105,7 +105,7 @@ def check_migrations(previous, files):
 def validate_launch(directory):
     result = subprocess.run([sys.executable, "-B", str(directory / "tools/dev_runtime.py"),
                              "--environment", "formal", "--config",
-                             str(directory / "config/formal-runtime.local.json"), "--check"],
+                             str(directory / "config/prod-runtime.json"), "--check"],
                             cwd=directory, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     # The shared launcher prints only paths/field names; never dump credentials.
     print(result.stdout, end="")
@@ -154,7 +154,7 @@ def prepare(args):
     require(previous.parent == releases and previous.name.startswith("ro-agent-v1-"), "原发布目录越界。")
     branch = git(source, "branch", "--show-current")
     commit = git(source, "rev-parse", "HEAD")
-    require(branch == "feat/robot-agent-v1", "源码不是约定的 feat/robot-agent-v1 分支。")
+    require(branch == "main", "源码不是约定的 main 分支。")
     print("[1/4] 读取当前 v1 工作目录，包含未提交改动。")
     verify_manifest(previous)
     files = source_files(source)

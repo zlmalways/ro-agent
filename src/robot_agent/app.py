@@ -57,6 +57,8 @@ def create_app(*, service=None, identity=None, resources=None, inputs=None):
     @app.exception_handler(asyncpg.InternalClientError)
     @app.exception_handler(OSError)
     async def persistence_error(request: Request, exc):
+        if isinstance(exc, PermissionError):
+            return JSONResponse(status_code=403, content={"detail": str(exc) or "FORBIDDEN"})
         runtime = getattr(request.app.state, "runtime", None)
         code = ("DATABASE_UNAVAILABLE"
                 if getattr(runtime, "error", "") == "DATABASE_UNAVAILABLE"

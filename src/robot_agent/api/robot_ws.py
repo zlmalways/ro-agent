@@ -246,9 +246,12 @@ async def robot_ws(ws: WebSocket):
                     if voice_session is None:
                         await ws.close(code=1013)
                         return
+                    encoded = frame.get("wav_b64", "")
+                    if not isinstance(encoded, str):
+                        raise PlanError("invalid voice segment")
                     try:
-                        audio = base64.b64decode(frame.get("wav_b64", ""), validate=True)
-                    except ValueError:
+                        audio = base64.b64decode(encoded, validate=True)
+                    except (ValueError, TypeError):
                         raise PlanError("invalid voice segment") from None
                     capture_id = frame.get("capture_id")
                     if capture_id is not None:

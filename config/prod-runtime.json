@@ -99,6 +99,39 @@
           "vla_skill",
           "move_to"
         ]
+      },
+      {
+        "customer_id": "local-development",
+        "binding_id": "t1-43-binding",
+        "wire_robot_id": "t1-43cmd",
+        "voice_wire_robot_id": "t1-43",
+        "token_env": "RO_AGENT_T1_43_TOKEN",
+        "allowed_actions": [
+          "vla_skill",
+          "move_to"
+        ]
+      },
+      {
+        "customer_id": "local-development",
+        "binding_id": "t1-42-binding",
+        "wire_robot_id": "t1-42cmd",
+        "voice_wire_robot_id": "t1-42",
+        "token_env": "RO_AGENT_T1_42_TOKEN",
+        "allowed_actions": [
+          "vla_skill",
+          "move_to"
+        ]
+      },
+      {
+        "customer_id": "local-development",
+        "binding_id": "t1-44-binding",
+        "wire_robot_id": "t1-44cmd",
+        "voice_wire_robot_id": "t1-44",
+        "token_env": "RO_AGENT_T1_44_TOKEN",
+        "allowed_actions": [
+          "vla_skill",
+          "move_to"
+        ]
       }
     ],
     "voice_pcm": {

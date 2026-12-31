@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
@@ -78,7 +78,10 @@ async def stream_fleet(request: Request, selected: str | None = None):
                 now = datetime.now(timezone.utc)
                 dirty.update(key for key, deadline in deadlines.items() if deadline <= now)
                 if initial or dirty:
-                    if await web_context(request) != context:
+                    try:
+                        if await web_context(request) != context:
+                            return
+                    except HTTPException:
                         return
                     updates, detail, expiry = await fleet_view(
                         resources, service, context, selection, None if initial else dirty)

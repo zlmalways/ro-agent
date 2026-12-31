@@ -51,11 +51,12 @@ async def test_api_rejects_forged_trusted_fields(persisted_service):
         assert robot.sent == []
 
 
-async def test_explicit_text_limit_never_creates_task(persisted_service, postgres_store):
+async def test_explicit_text_limit_never_creates_task(persisted_service):
     service, robot = persisted_service
     service.max_text_chars = 4
     async with httpx.AsyncClient(transport=httpx.ASGITransport(api_app(service)), base_url="http://test") as client:
         result = await client.post("/api/robot-agent/tasks", json={"text": "too long"}, headers=HEADERS)
         assert result.status_code == 422
-    assert await postgres_store.pool.fetchval("SELECT count(*) FROM ra_tasks") == 0
+        history = (await client.get("/api/robot-agent/tasks", headers=HEADERS)).json()
+        assert history["tasks"] == []
     assert robot.sent == []

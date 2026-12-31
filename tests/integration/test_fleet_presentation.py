@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from robot_agent.domain.models import ConflictError, DependencyUnavailable, PlanError
 from tests.integration.test_scheduling import fleet, USER, ADMIN, INPUT  # noqa: F401
-from tests.fixtures.submission import submit_and_plan
+from tests.fixtures.submission import dispatch_ready, submit_and_plan
 
 pytestmark = pytest.mark.integration
 
@@ -135,7 +135,7 @@ async def test_task_allocation_plan_and_command_have_distinct_lifetimes(fleet):
     home = await service.home_tasks(USER)
     for controls in (approved.interaction, history["tasks"][0]["interaction"], home[0]["interaction"]):
         assert controls["can_stop_execution"]
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     running = await service.get(USER, view.task_id)
     assert running.allocation_robot_binding_id == "test-binding"
     assert running.result_summary[0]["robot_binding_id"] == running.allocation_robot_binding_id
@@ -167,7 +167,7 @@ async def test_unallocated_plan_can_only_cancel_whole_turn(fleet):
         await service.pause_execution(USER, task.task_id, task.version, "pause", expected_turn_id=task.turn_id,
                                       plan_id=task.plan_id, expected_command_id="")
     ended = await service.cancel(USER, task.task_id, task.version, "cancel", expected_turn_id=task.turn_id)
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     assert ended.state == "CANCELLED" and len(frames["A"]) == 1
     assert frames["A"][0]["plan_id"] == first.plan_id
 
@@ -214,7 +214,7 @@ async def test_queued_task_is_not_shown_as_allocated(fleet):
     service, _, _, _, _, _, connect = fleet
     await connect("A")
     first = await submit_and_plan(service, USER, INPUT, "first")
-    await service._dispatch_pending(wait_for_send=True)
+    await dispatch_ready(service)
     running = await service.get(USER, first.task_id)
     assert running.allocation_robot_binding_id == "test-binding"
     assert running.result_summary[0]["robot_binding_id"] == "test-binding"

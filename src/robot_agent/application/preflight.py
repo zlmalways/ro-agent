@@ -9,6 +9,10 @@ from robot_agent.domain.validation import validate_plan
 
 
 _MISSING = object()
+_LOCAL_REPLAY_SKILLS = frozenset({
+    "place_left_drink_in_meeting_room",
+    "handover_coffee_to_person_left_replay",
+})
 
 
 def _readiness_failure(snapshot, step, field, expected):
@@ -85,7 +89,9 @@ class Preflight:
             if step.action == "vla_skill":
                 if snapshot.readiness.get("brain_server_ready") is not True:
                     readiness_failures.append(_readiness_failure(snapshot, step, "brain_server_ready", True))
-                if snapshot.readiness.get("brain_engine") != "ready":
+                # This recorded placement uses the same skill server but runs locally.
+                if (step.args["skill_id"] not in _LOCAL_REPLAY_SKILLS
+                        and snapshot.readiness.get("brain_engine") != "ready"):
                     readiness_failures.append(_readiness_failure(snapshot, step, "brain_engine", "ready"))
         if readiness_failures:
             raise ReadinessBlocked(error_id=str(uuid4()), phase=phase, details={

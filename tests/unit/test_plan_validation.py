@@ -5,7 +5,6 @@ from dataclasses import replace
 import pytest
 
 from robot_agent.adapters.identity import ConfiguredIdentity
-from robot_agent.adapters.llm import _available_motions
 from robot_agent.adapters.policy import ConfiguredPolicy
 from robot_agent.application.executor import Executor
 from robot_agent.application.preflight import Preflight
@@ -69,11 +68,10 @@ async def test_rotation_uses_navigation_readiness_without_a_waypoint():
     args = {"motion": "rotate_clockwise_90"}
     request = candidate([{"step_id": "s1", "action": "move_to", "args": args, "depends_on": []}])
     current = replace(snapshot(), waypoints={}, readiness={"nav_server_ready": True})
-    assert _available_motions(current) == ["rotate_clockwise_90", "rotate_counterclockwise_90"]
-    assert _available_motions(replace(current, allowed_actions=frozenset())) == []
-    assert _available_motions(replace(current, skills=frozenset())) == []
     with pytest.raises(PlanError, match="ACTION_UNSUPPORTED"):
         validate_plan(request, replace(current, allowed_actions=frozenset()), ROBOT_ACTION_CATALOG)
+    with pytest.raises(PlanError, match="ACTION_UNSUPPORTED"):
+        validate_plan(request, replace(current, skills=frozenset()), ROBOT_ACTION_CATALOG)
     context = TrustedContext(current.customer_id, "user", "test-user")
     identity = ConfiguredIdentity(users={"test": {"customer_id": context.customer_id, "actor_id": context.actor_id}},
                                   robots={})

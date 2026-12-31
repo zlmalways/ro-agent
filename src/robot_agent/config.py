@@ -20,12 +20,14 @@ def load_provider_config(env=None):
     if selected not in {"gpt", "deepseek", "relay"}:
         return None
     prefix = selected.upper()
+    default_timeout = "240" if selected == "relay" else "30"
+    raw_timeout = (env.get(f"{prefix}_TIMEOUT_S") or "").strip() or default_timeout
     return ProviderConfig(
         selected,
         env.get(f"{prefix}_BASE_URL", "").strip(),
         env.get(f"{prefix}_API_KEY", "").strip(),
         env.get(f"{prefix}_MODEL", "").strip(),
-        float(env.get(f"{prefix}_TIMEOUT_S", "240" if selected == "relay" else "30")),
+        float(raw_timeout),
     )
 
 

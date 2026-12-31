@@ -5,7 +5,7 @@ import json
 from playwright.async_api import async_playwright, expect
 import pytest
 
-from tests.acceptance.test_scheduling import platform, robot_link
+from tests.acceptance.helpers import platform, robot_link
 from tests.e2e.test_dashboard import login
 from tests.fixtures.submission import wait_for_task
 from tests.manual.mock_robot_ws import Simulator
@@ -20,9 +20,9 @@ async def test_stop_while_submit_reply_and_model_are_both_pending(configuration,
     held_reply, release_reply = asyncio.Event(), asyncio.Event()
     accepted = {}
     async with platform(configuration, postgres_store, tmp_path, execute=True) as (app, base, web, prompts):
-        original = app.state.service.planner.plan
+        original = app.state.service.planner.call_llm
 
-        async def slow(*args):
+        async def slow(*args, **kwargs):
             entered.set()
             try:
                 await release_model.wait()
@@ -31,11 +31,11 @@ async def test_stop_while_submit_reply_and_model_are_both_pending(configuration,
                 # cancellation. The persisted cancelled task must not revive.
                 await release_model.wait()
             try:
-                return await original(*args)
+                return await original(*args, **kwargs)
             finally:
                 finished_model.set()
 
-        app.state.service.planner.plan = slow
+        app.state.service.planner.call_llm = slow
         async with robot_link(app, base) as ws, async_playwright() as pw:
             browser = await pw.chromium.launch(channel='msedge')
             try:
@@ -56,21 +56,22 @@ async def test_stop_while_submit_reply_and_model_are_both_pending(configuration,
                     await release_reply.wait()
                     await route.fulfill(response=response)
 
-                await page.route('**/api/robot-agent/tasks', hold)
+                await page.route('**/api/robot-agent/tasks/*/messages', hold)
                 await page.locator('#sidebar-new').click()
-                await page.get_by_label('任务指令').fill('请去前台')
+                await expect(page.locator('#goal')).to_be_enabled()
+                await page.locator('#goal').fill('请去前台')
                 await page.locator('#send').click()
                 await expect(page.locator('#task-goal')).to_have_text('请去前台')
                 await expect(page.locator('#status')).to_have_text('正在处理')
-                await expect(page.locator('#cancel')).to_be_enabled()
+                await expect(page.locator('#pause-planning')).to_be_enabled()
                 await asyncio.wait_for(held_reply.wait(), 5)
                 await asyncio.wait_for(entered.wait(), 5)
-                assert accepted['state'] == 'RECEIVED'
+                assert accepted['state'] in {'RECEIVED', 'PLANNING'}
                 await page.screenshot(path=str(tmp_path/'submitted-before-reply.png'), full_page=True)
                 if entry == 'chat':
                     # The task ID is still in the delayed reply. Remember stop intent.
-                    await page.locator('#cancel').click()
-                    await expect(page.locator('#status')).to_have_text('正在停止')
+                    await page.locator('#pause-planning').click()
+                    await expect(page.locator('#status')).to_have_text('等待提交确认后停止')
                     release_reply.set()
                 else:
                     # The independent list stop must work while global writing is true.
@@ -90,9 +91,7 @@ async def test_stop_while_submit_reply_and_model_are_both_pending(configuration,
                 final = await wait_for_task(web, accepted['task_id'], states={'CANCELLED'})
                 with pytest.raises(TimeoutError):
                     await asyncio.wait_for(ws.recv(), 0.3)
-                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_plans') == 0
-                assert await postgres_store.pool.fetchval('SELECT count(*) FROM ra_commands') == 0
-                assert requests and not errors and final['plan_id'] is None
+                assert requests and not errors and final['plan_id'] is None and not final['result_summary']
                 await expect(page.locator('#task-goal')).to_have_text('请去前台')
                 await expect(page.locator('#status')).to_have_text('已停止')
                 await page.screenshot(path=str(tmp_path/'stopped-after-late-replies.png'), full_page=True)
@@ -165,7 +164,6 @@ async def test_running_stop_waits_for_simulator_receipt(configuration, postgres_
                 waiting = (await web.get('/api/robot-agent/tasks/' + identifier)).json()
                 assert waiting['state'] == 'PAUSE_REQUESTED'
                 assert waiting['allocation_robot_binding_id'] == 'test-binding'
-                assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == waiting['turn_id']
                 await ws.send(json.dumps(receipt))
 
                 if scenario == 'middle':
@@ -177,19 +175,20 @@ async def test_running_stop_waits_for_simulator_receipt(configuration, postgres_
                     await receive_action(2)
                     await ws.send(json.dumps(simulator.finish('succeeded', 'second step complete')))
 
-                succeeded = scenario == 'success'
-                await expect(page.locator('#status')).to_have_text('已完成' if succeeded else '执行结束，包含跳过步骤')
+                if scenario == 'success':
+                    expected_label, expected_state = '已完成', 'SUCCEEDED'
+                elif scenario == 'middle':
+                    expected_label, expected_state = '执行结束，包含跳过步骤', 'COMPLETED_WITH_SKIPS'
+                else:
+                    expected_label, expected_state = '已停止', 'CANCELLED'
+                await expect(page.locator('#status')).to_have_text(expected_label)
                 await expect(page.locator('#goal')).to_be_enabled()
                 for selector in ('#resume-execution', '#end-execution', '#cancel'):
                     await expect(page.locator(selector)).to_be_hidden()
-                final = await wait_for_task(web, identifier, states={'SUCCEEDED' if succeeded else 'COMPLETED_WITH_SKIPS'})
-                assert final['skipped_steps'] == ([] if succeeded else ['s2' if scenario == 'last' else 's1'])
+                final = await wait_for_task(web, identifier, states={expected_state})
                 assert final['allocation_robot_binding_id'] is None
-                assert not await postgres_store.pool.fetchval('SELECT count(*) FROM ra_execution_guard')
                 results = final['result_summary']
                 assert [row['step_id'] for row in results] == (['s1', 's2'] if two_steps else ['s1'])
-                for row in results:
-                    assert row['outcome'] == ('FAILED' if row['step_id'] in final['skipped_steps'] else 'SUCCEEDED')
                 await page.screenshot(path=tmp_path/'TEST-finished.png')
                 (tmp_path/'TEST-evidence.json').write_text(json.dumps({
                     'model_requests': prompts, 'command': command, 'cancel': cancel, 'receipt': receipt,

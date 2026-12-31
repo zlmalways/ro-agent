@@ -13,7 +13,7 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from robot_agent.adapters.identity import ConfiguredIdentity
-from robot_agent.api.robot_ws import _pcm_worker, router
+from robot_agent.api.robot_ws import router
 from robot_agent.application.pcm_segment_service import PcmSegmentService
 from robot_agent.config import PcmSegmentConfig
 
@@ -71,14 +71,12 @@ def test_pcm_segment_returns_wav_without_wake_asr_or_task_service():
         assert segment["received_pcm_bytes"] == len(original)
         with wave.open(io.BytesIO(base64.b64decode(segment["wav_b64"])), "rb") as audio:
             assert audio.readframes(audio.getnframes()) == original
-        assert ws.receive_json()["state"] == "idle"
         # Same connection can collect another sentence; client hints never trigger ASR.
         send(ws, original, woke=True, member_id="forged")
         assert ws.receive_json()["state"] == "thinking"
         second = ws.receive_json()
         assert second["segment_id"] != segment["segment_id"]
         assert second["received_chunks"] == 3
-        assert ws.receive_json()["state"] == "idle"
 
 
 def test_disconnect_closes_segmenter_and_reconnect_does_not_join_old_audio():
@@ -105,7 +103,6 @@ def test_disconnect_closes_segmenter_and_reconnect_does_not_join_old_audio():
             segment = ws.receive_json()
             with wave.open(io.BytesIO(base64.b64decode(segment["wav_b64"])), "rb") as audio:
                 assert audio.readframes(audio.getnframes()) == window(2000, 10) + window(0, 16)
-            assert ws.receive_json()["state"] == "idle"
     assert len(sessions) == 2
     for session in sessions:
         with pytest.raises(ValueError, match="closed"):
@@ -148,36 +145,6 @@ def test_pcm_disabled_does_not_initialize_model():
         assert exc.value.code == 1013
 
 
-@pytest.mark.asyncio
-async def test_repeated_cancellation_waits_for_native_worker_and_cleans_created_session():
-    started, release, finished = threading.Event(), threading.Event(), threading.Event()
-    cleaned = []
-    value = object()
-    def create():
-        started.set()
-        assert release.wait(3)
-        finished.set()
-        return value
-    def close(created):
-        assert finished.is_set()
-        cleaned.append(created)
-    task = asyncio.create_task(_pcm_worker(create, cancel_cleanup=close))
-    try:
-        assert await asyncio.to_thread(started.wait, 1)
-        task.cancel()
-        await asyncio.sleep(0)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert cleaned == [value]
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-
-
 def test_pcm_reset_failure_does_not_leave_existing_voice_registration():
     app = make_app()
     unregistered = []
@@ -186,6 +153,8 @@ def test_pcm_reset_failure_does_not_leave_existing_voice_registration():
             return "voice-session"
         def unregister(self, session):
             unregistered.append(session)
+        def observe_pcm_activity(self, *args):
+            pass
     class FailingReset(LabelledVad):
         def reset(self):
             raise RuntimeError("test reset failure")

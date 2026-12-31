@@ -45,6 +45,8 @@ class DoubaoTTS:
                         if payload == "[DONE]":
                             break
                         event = json.loads(payload)
+                        if not isinstance(event, dict):
+                            raise DependencyUnavailable("TTS_UNAVAILABLE")
                         if event.get("code") not in {None, 0, 20000000}:
                             raise DependencyUnavailable("TTS_PROVIDER_ERROR")
                         data = event.get("data")
