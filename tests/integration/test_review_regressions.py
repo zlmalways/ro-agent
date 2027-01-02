@@ -101,7 +101,7 @@ async def formal_resources(store):
     resources = Resources(store, freshness_seconds=60, max_entries=100)
     admin = replace(USER, roles=frozenset({"maintainer"}))
     await resources.put(admin, "test-binding", "environment", {"test-table": "verified test table"}, ("test-survey",))
-    await resources.put(admin, "test-binding", "capability", {"test-pick": "verified test pick"}, ("test-preset",))
+    await resources.create_skill(admin, "test-pick", "verified test pick")
     return resources
 
 

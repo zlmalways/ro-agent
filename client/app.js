@@ -5,6 +5,7 @@ const pages = {
   home: '首页',
   tasks: '任务',
   robots: '舰队',
+  skills: '技能',
   settings: '设置'
 };
 const states = {
@@ -55,7 +56,8 @@ let fleetStream = null, fleetReconnect = null;
 const fleetButtons = new Map();
 let fleetDetailKey = null;
 let fleetApprovalSaving = false, fleetApprovalMinVersion = 0, fleetApprovalFeedback = '';
-let fleetSkillSaving = false, fleetSkillFeedback = '', fleetSkillFilter = 'all', fleetSkillQuery = '';
+let skillsCatalog = [], skillsLoading = false, skillsSaving = false, skillsStatus = '', skillsFilter = 'all', skillsQuery = '';
+let editingSkill = null;
 let returnPage = 'home';
 let lookupRequest = 0;
 const stopRequests = new Map();
@@ -630,13 +632,17 @@ function resetIdentity() {
   fleetApprovalSaving = false;
   fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
-  fleetSkillSaving = false;
-  fleetSkillFeedback = '';
-  fleetSkillFilter = 'all';
-  fleetSkillQuery = '';
-  if ($('robot-vla-skills-dialog')?.open) $('robot-vla-skills-dialog').close();
+  skillsCatalog = [];
+  skillsLoading = false;
+  skillsSaving = false;
+  skillsStatus = '';
+  skillsFilter = 'all';
+  skillsQuery = '';
+  editingSkill = null;
+  if ($('skill-editor')?.open) $('skill-editor').close();
   renderRobotApproval();
   renderRobotVlaSkills();
+  renderSkills();
   $('robot-list').replaceChildren();
   credential = '';
   actorId = '';
@@ -749,135 +755,279 @@ $('robot-approval-toggle').onclick = async () => {
 
 function renderRobotVlaSkills() {
   const detail = selectedFleetDetail();
-  const entries = Object.entries(detail?.capability?.entries || {});
+  const catalogSkills = Array.isArray(detail?.capability?.skills) ? detail.capability.skills : [];
   const tile = $('robot-vla-skills');
-  const dialog = $('robot-vla-skills-dialog');
   if (!tile) return;
-  const visible = page === 'robots' && Boolean(detail) && entries.length > 0;
+  const visible = page === 'robots' && Boolean(detail) && catalogSkills.length > 0;
   tile.hidden = !visible;
   if (!visible) {
-    if (dialog?.open) dialog.close();
     $('robot-vla-skills-chips')?.replaceChildren();
-    $('robot-vla-skills-list')?.replaceChildren();
     return;
   }
-  const settings = detail.vla_skill_settings || {};
-  const enabledEntries = entries.filter(([skillId]) => settings?.[skillId]?.keep_grippers_on_ready === true);
+  const matchedIds = detail?.snapshot?.brain_skills ? new Set(Object.keys(detail.snapshot.brain_skills)) : null;
+  const scoped = matchedIds && matchedIds.size > 0
+    ? catalogSkills.filter(item => matchedIds.has(item.skill_id))
+    : catalogSkills;
+  const enabledItems = scoped.filter(item => item.keep_grippers_on_ready === true);
   const badge = $('robot-vla-skills-badge');
-  badge.textContent = enabledEntries.length
-    ? '已开启 ' + enabledEntries.length + ' / ' + entries.length
-    : '默认重置 · 0 / ' + entries.length;
-  badge.classList.toggle('active', enabledEntries.length > 0);
+  badge.textContent = enabledItems.length
+    ? '已开启 ' + enabledItems.length + ' / ' + scoped.length
+    : '默认重置 · 0 / ' + scoped.length;
+  badge.classList.toggle('active', enabledItems.length > 0);
 
   const chips = $('robot-vla-skills-chips');
   chips.replaceChildren();
-  if (!enabledEntries.length) {
-    chips.append(node('span', '所有技能按默认姿态重置夹爪，点击可单独开启', 'chip muted'));
+  if (!enabledItems.length) {
+    chips.append(node('span', '全部继承平台总表默认值（重置夹爪），点击前往技能库修改', 'chip muted'));
   } else {
-    for (const [, label] of enabledEntries.slice(0, 3)) {
-      chips.append(node('span', label, 'chip'));
+    for (const item of enabledItems.slice(0, 3)) {
+      chips.append(node('span', item.name, 'chip'));
     }
-    if (enabledEntries.length > 3) {
-      chips.append(node('span', '+' + (enabledEntries.length - 3), 'chip'));
+    if (enabledItems.length > 3) {
+      chips.append(node('span', '+' + (enabledItems.length - 3), 'chip'));
     }
   }
+}
 
-  $('robot-vla-skills-dialog-title').textContent = '回 ready 夹爪保持 · ' + detail.robot.binding_id;
-  $('robot-vla-skills-filter-all').textContent = '全部 (' + entries.length + ')';
-  $('robot-vla-skills-filter-on').textContent = '已开启 (' + enabledEntries.length + ')';
-  $('robot-vla-skills-filter-all').setAttribute('aria-pressed', String(fleetSkillFilter === 'all'));
-  $('robot-vla-skills-filter-on').setAttribute('aria-pressed', String(fleetSkillFilter === 'on'));
-  if ($('robot-vla-skills-search').value !== fleetSkillQuery) {
-    $('robot-vla-skills-search').value = fleetSkillQuery;
+async function loadSkills() {
+  if (!credential) {
+    skillsCatalog = [];
+    skillsStatus = '请先设置访问凭据。';
+    renderSkills();
+    return;
   }
+  const epoch = identityEpoch;
+  skillsLoading = true;
+  skillsStatus = '正在读取平台技能库…';
+  renderSkills();
+  try {
+    const items = await api('/skills');
+    if (epoch !== identityEpoch) return;
+    skillsCatalog = Array.isArray(items) ? items : [];
+    skillsStatus = skillsCatalog.length ? '共登记 ' + skillsCatalog.length + ' 个技能。' : '尚未登记任何技能，点击右上角「新建技能」添加。';
+  } catch (error) {
+    if (epoch !== identityEpoch) return;
+    skillsStatus = '读取技能库失败：' + error.message;
+  } finally {
+    if (epoch === identityEpoch) {
+      skillsLoading = false;
+      renderSkills();
+    }
+  }
+}
 
-  const list = $('robot-vla-skills-list');
-  const feedback = $('robot-vla-skills-feedback');
-  const bindingId = detail.robot.binding_id;
-  const q = fleetSkillQuery.trim().toLowerCase();
-  const filtered = entries.filter(([skillId, label]) => {
-    const isOn = settings?.[skillId]?.keep_grippers_on_ready === true;
-    if (fleetSkillFilter === 'on' && !isOn) return false;
+function openSkillEditor(skill = null) {
+  const dialog = $('skill-editor');
+  if (!dialog) return;
+  editingSkill = skill;
+  $('skill-editor-title').textContent = skill ? '编辑技能 · ' + skill.skill_id : '新建技能';
+  $('skill-id-input').value = skill ? skill.skill_id : '';
+  $('skill-id-input').disabled = Boolean(skill);
+  $('skill-name-input').value = skill ? skill.name : '';
+  $('skill-desc-input').value = skill ? (skill.description || '') : '';
+  $('skill-keep-grippers-input').checked = Boolean(skill?.keep_grippers_on_ready);
+  $('skill-editor-status').textContent = '';
+  $('skill-editor-save').disabled = false;
+  if (!dialog.open) dialog.showModal();
+  (skill ? $('skill-name-input') : $('skill-id-input')).focus();
+}
+
+function renderSkills() {
+  const list = $('skills-list');
+  if (!list) return;
+  const enabledCount = skillsCatalog.filter(item => item.keep_grippers_on_ready).length;
+  if ($('skills-filter-all')) {
+    $('skills-filter-all').textContent = '全部 (' + skillsCatalog.length + ')';
+    $('skills-filter-all').setAttribute('aria-pressed', String(skillsFilter === 'all'));
+  }
+  if ($('skills-filter-on')) {
+    $('skills-filter-on').textContent = '保持夹爪 (' + enabledCount + ')';
+    $('skills-filter-on').setAttribute('aria-pressed', String(skillsFilter === 'on'));
+  }
+  if ($('skills-search') && $('skills-search').value !== skillsQuery) {
+    $('skills-search').value = skillsQuery;
+  }
+  if ($('skills-status')) {
+    $('skills-status').textContent = skillsStatus || (credential ? '' : '请先设置访问凭据。');
+  }
+  if ($('skills-new')) $('skills-new').disabled = !credential || skillsSaving;
+  if ($('skills-refresh')) $('skills-refresh').disabled = !credential || skillsLoading || skillsSaving;
+
+  const q = skillsQuery.trim().toLowerCase();
+  const filtered = skillsCatalog.filter(item => {
+    if (skillsFilter === 'on' && !item.keep_grippers_on_ready) return false;
     if (!q) return true;
-    return label.toLowerCase().includes(q) || skillId.toLowerCase().includes(q);
+    return (item.name || '').toLowerCase().includes(q)
+      || (item.skill_id || '').toLowerCase().includes(q)
+      || (item.description || '').toLowerCase().includes(q);
   });
 
   list.replaceChildren();
-  if (!filtered.length) {
-    list.append(node('div', fleetSkillFilter === 'on' ? '当前没有开启夹爪保持的技能。' : '没有匹配的技能。', 'dlg-empty'));
-  } else {
-    for (const [skillId, label] of filtered) {
-      const enabled = settings?.[skillId]?.keep_grippers_on_ready === true;
-      const row = node('div', '', 'skill-row');
-      const copy = node('div', '', 'skill-copy');
-      copy.append(node('div', label, 'skill-name'), node('div', skillId, 'skill-id'));
-      const ctrl = node('div', '', 'skill-ctrl');
-      const pill = node('span', fleetSkillSaving ? '保存中…' : enabled ? '保持夹爪' : '默认重置',
-        'state-pill' + (enabled && !fleetSkillSaving ? ' on' : ''));
-      const toggle = node('button', '', 'robot-approval-switch');
-      toggle.type = 'button';
-      toggle.setAttribute('role', 'switch');
-      toggle.setAttribute('aria-checked', String(enabled));
-      toggle.setAttribute('aria-label', label + '回 ready 保持夹爪');
-      toggle.disabled = Boolean(fleetError || fleetSkillSaving);
-      toggle.append(node('span', ''));
-      toggle.onclick = async () => {
-        if (fleetError || fleetSkillSaving) return;
-        const epoch = identityEpoch;
-        fleetSkillSaving = true;
-        fleetSkillFeedback = '正在保存…';
-        renderRobotVlaSkills();
-        try {
-          const updated = await api(
-            '/robots/' + encodeURIComponent(bindingId) + '/vla-skills/' + encodeURIComponent(skillId) + '/settings',
-            {method: 'PUT', headers: {'Content-Type': 'application/json'},
-             body: JSON.stringify({keep_grippers_on_ready: !enabled})});
-          if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
-          detail.vla_skill_settings = updated.vla_skill_settings || {};
-          fleetSkillFeedback = '已保存：「' + label + '」回 ready 时' + (updated.keep_grippers_on_ready ? '保持夹爪。' : '恢复默认重置。');
-        } catch (error) {
-          if (epoch !== identityEpoch || fleetSelection !== bindingId) return;
-          fleetSkillFeedback = error.status === 403 ? '当前账号没有修改技能设置的权限。' : '保存失败：' + error.message;
-        } finally {
-          if (epoch === identityEpoch) {
-            fleetSkillSaving = false;
-            renderRobotVlaSkills();
-          }
-        }
-      };
-      ctrl.append(pill, toggle);
-      row.append(copy, ctrl);
-      list.append(row);
-    }
+  if (!credential) {
+    list.append(node('div', '请先到设置页连接服务。', 'dlg-empty'));
+    return;
   }
-  feedback.textContent = fleetSkillFeedback || '点击开关立即保存';
+  if (!filtered.length) {
+    list.append(node('div', skillsFilter === 'on' ? '当前没有开启夹爪保持的技能。' : '暂无匹配的技能。', 'dlg-empty'));
+    return;
+  }
+  for (const item of filtered) {
+    const row = node('div', '', 'skill-row');
+    const copy = node('div', '', 'skill-copy');
+    copy.append(node('div', item.name, 'skill-name'), node('div', item.skill_id + (item.description ? ' · ' + item.description : ''), 'skill-id'));
+    const ctrl = node('div', '', 'skill-ctrl');
+    const pill = node('span', item.keep_grippers_on_ready ? '保持夹爪' : '默认重置',
+      'state-pill' + (item.keep_grippers_on_ready ? ' on' : ''));
+    const toggle = node('button', '', 'robot-approval-switch');
+    toggle.type = 'button';
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-checked', String(Boolean(item.keep_grippers_on_ready)));
+    toggle.setAttribute('aria-label', item.name + '回 ready 保持夹爪');
+    toggle.disabled = skillsSaving;
+    toggle.append(node('span', ''));
+    toggle.onclick = async () => {
+      if (skillsSaving) return;
+      const epoch = identityEpoch;
+      skillsSaving = true;
+      skillsStatus = '正在保存「' + item.name + '」…';
+      renderSkills();
+      try {
+        const updated = await api('/skills/' + encodeURIComponent(item.skill_id), {
+          method: 'PUT',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            name: item.name,
+            description: item.description || '',
+            keep_grippers_on_ready: !item.keep_grippers_on_ready,
+            expected_version: item.version
+          })
+        });
+        if (epoch !== identityEpoch) return;
+        skillsCatalog = skillsCatalog.map(s => s.skill_id === updated.skill_id ? updated : s);
+        skillsStatus = '已保存：「' + updated.name + '」回 ready 时' + (updated.keep_grippers_on_ready ? '保持夹爪。' : '恢复默认重置。');
+      } catch (error) {
+        if (epoch !== identityEpoch) return;
+        skillsStatus = error.status === 403 ? '当前账号没有修改技能库的权限。'
+          : error.status === 409 ? '技能已被其他页面修改，请刷新后再试。'
+          : '保存失败：' + error.message;
+      } finally {
+        if (epoch === identityEpoch) {
+          skillsSaving = false;
+          renderSkills();
+        }
+      }
+    };
+    const editBtn = node('button', '编辑', 'quiet');
+    editBtn.type = 'button';
+    editBtn.disabled = skillsSaving;
+    editBtn.onclick = () => openSkillEditor(item);
+    const delBtn = node('button', '删除', 'quiet');
+    delBtn.type = 'button';
+    delBtn.disabled = skillsSaving;
+    delBtn.onclick = async () => {
+      if (skillsSaving) return;
+      const epoch = identityEpoch;
+      skillsSaving = true;
+      skillsStatus = '正在删除「' + item.name + '」…';
+      renderSkills();
+      try {
+        await api('/skills/' + encodeURIComponent(item.skill_id) + '?expected_version=' + encodeURIComponent(item.version), {method: 'DELETE'});
+        if (epoch !== identityEpoch) return;
+        skillsCatalog = skillsCatalog.filter(s => s.skill_id !== item.skill_id);
+        skillsStatus = '已删除技能「' + item.name + '」。';
+      } catch (error) {
+        if (epoch !== identityEpoch) return;
+        skillsStatus = error.status === 403 ? '当前账号没有删除技能的权限。'
+          : error.status === 409 ? '技能已被其他页面修改，请刷新后再试。'
+          : '删除失败：' + error.message;
+      } finally {
+        if (epoch === identityEpoch) {
+          skillsSaving = false;
+          renderSkills();
+        }
+      }
+    };
+    ctrl.append(pill, toggle, editBtn, delBtn);
+    row.append(copy, ctrl);
+    list.append(row);
+  }
 }
 
 {
   const tile = $('robot-vla-skills');
-  const dialog = $('robot-vla-skills-dialog');
-  const openDialog = () => {
-    if (!tile || tile.hidden || !dialog) return;
-    renderRobotVlaSkills();
-    if (!dialog.open) dialog.showModal();
-  };
+  const goSkills = () => { location.hash = 'skills'; };
   if (tile) {
-    tile.onclick = openDialog;
+    tile.onclick = goSkills;
     tile.onkeydown = event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openDialog(); }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); goSkills(); }
     };
   }
-  if ($('robot-vla-skills-close')) $('robot-vla-skills-close').onclick = () => dialog.close();
-  if ($('robot-vla-skills-done')) $('robot-vla-skills-done').onclick = () => dialog.close();
+  const dialog = $('skill-editor');
+  if ($('skills-refresh')) $('skills-refresh').onclick = loadSkills;
+  if ($('skills-new')) $('skills-new').onclick = () => openSkillEditor(null);
+  if ($('skill-editor-close')) $('skill-editor-close').onclick = () => dialog.close();
+  if ($('skill-editor-cancel')) $('skill-editor-cancel').onclick = () => dialog.close();
   if (dialog) dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
-  if ($('robot-vla-skills-search')) {
-    $('robot-vla-skills-search').oninput = event => { fleetSkillQuery = event.target.value; renderRobotVlaSkills(); };
+  if ($('skills-search')) {
+    $('skills-search').oninput = event => { skillsQuery = event.target.value; renderSkills(); };
   }
-  if ($('robot-vla-skills-filter-all')) {
-    $('robot-vla-skills-filter-all').onclick = () => { fleetSkillFilter = 'all'; renderRobotVlaSkills(); };
+  if ($('skills-filter-all')) {
+    $('skills-filter-all').onclick = () => { skillsFilter = 'all'; renderSkills(); };
   }
-  if ($('robot-vla-skills-filter-on')) {
-    $('robot-vla-skills-filter-on').onclick = () => { fleetSkillFilter = 'on'; renderRobotVlaSkills(); };
+  if ($('skills-filter-on')) {
+    $('skills-filter-on').onclick = () => { skillsFilter = 'on'; renderSkills(); };
+  }
+  if ($('skill-form')) {
+    $('skill-form').onsubmit = async event => {
+      event.preventDefault();
+      if (skillsSaving) return;
+      const skillId = $('skill-id-input').value.trim();
+      const name = $('skill-name-input').value.trim();
+      const description = $('skill-desc-input').value.trim();
+      const keep = $('skill-keep-grippers-input').checked;
+      if (!skillId || !name) {
+        $('skill-editor-status').textContent = '请填写技能编号和中文名称。';
+        return;
+      }
+      const epoch = identityEpoch;
+      skillsSaving = true;
+      $('skill-editor-save').disabled = true;
+      $('skill-editor-status').textContent = '正在保存…';
+      try {
+        let saved;
+        if (editingSkill) {
+          saved = await api('/skills/' + encodeURIComponent(editingSkill.skill_id), {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({name, description, keep_grippers_on_ready: keep, expected_version: editingSkill.version})
+          });
+          if (epoch !== identityEpoch) return;
+          skillsCatalog = skillsCatalog.map(s => s.skill_id === saved.skill_id ? saved : s);
+          skillsStatus = '已更新技能「' + saved.name + '」。';
+        } else {
+          saved = await api('/skills', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({skill_id: skillId, name, description, keep_grippers_on_ready: keep})
+          });
+          if (epoch !== identityEpoch) return;
+          skillsCatalog = [...skillsCatalog, saved].sort((a, b) => a.skill_id.localeCompare(b.skill_id));
+          skillsStatus = '已登记新技能「' + saved.name + '」。';
+        }
+        dialog.close();
+      } catch (error) {
+        if (epoch !== identityEpoch) return;
+        $('skill-editor-status').textContent = error.status === 403 ? '当前账号没有维护技能库的权限。'
+          : error.status === 409 ? (editingSkill ? '技能已被其他页面修改，请刷新后再试。' : '该技能编号已存在。')
+          : '保存失败：' + error.message;
+      } finally {
+        if (epoch === identityEpoch) {
+          skillsSaving = false;
+          $('skill-editor-save').disabled = false;
+          renderSkills();
+        }
+      }
+    };
   }
 }
 
@@ -921,7 +1071,7 @@ function renderFleet(ids = new Set([...fleetButtons.keys(), ...(fleetView?.robot
   // Ignore report timestamps when the values displayed on screen have not changed.
   const key = JSON.stringify([page, fleetSelection, fleetError, !!fleetView, detail?.robot, s?.readiness,
     s?.skills, s?.allowed_actions, s?.brain_skills, s?.waypoints, s?.environment_labels, s?.capability_labels,
-    detail?.capability, detail?.environment, detail?.approval_settings, detail?.vla_skill_settings,
+    detail?.capability, detail?.environment, detail?.approval_settings,
     detail?.availability, detail?.workflows]);
   if (key === fleetDetailKey) return;
   fleetDetailKey = key;
@@ -975,10 +1125,6 @@ function selectFleetRobot(bindingId) {
   fleetSelection = bindingId;
   fleetApprovalMinVersion = 0;
   fleetApprovalFeedback = '';
-  fleetSkillFeedback = '';
-  fleetSkillFilter = 'all';
-  fleetSkillQuery = '';
-  if ($('robot-vla-skills-dialog')?.open) $('robot-vla-skills-dialog').close();
   renderFleet([previous, bindingId]);
   watchFleet();
 }
@@ -1098,6 +1244,7 @@ function navigate() {
     fleetError = '';
   }
   if (page === 'tasks') taskHistory.enter();
+  if (page === 'skills') loadSkills();
 }
 
 const legacyReasons = {

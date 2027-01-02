@@ -148,8 +148,8 @@ async def reserved_workflow(configuration, postgres_store, tmp_path, request):
         await robot.send(json.dumps({"type": "readiness", "map": "测试地图", "waypoint_names": ["冰箱"], "busy": False,
                                      "brain_skills": ["pick_cola"], "brain_server_ready": True, "brain_engine": "ready",
                                      "nav_server_ready": True}))
-        (await web.post("/api/robot-agent/resources/capabilities/versions?binding_id=test-binding",
-                        json={"entries": {"pick_cola": "拿可乐"}, "base_version": 0, "source_refs": ["TEST"]})).raise_for_status()
+        (await web.post("/api/robot-agent/skills",
+                        json={"skill_id": "pick_cola", "name": "拿可乐"})).raise_for_status()
         url = "/api/robot-agent/robots/test-binding"
         async with asyncio.timeout(5):
             while "pick_cola" not in (await web.get(url)).json()["snapshot"]["brain_skills"]:
@@ -166,13 +166,12 @@ async def reserved_workflow(configuration, postgres_store, tmp_path, request):
 
 async def test_saved_workflows_recheck_each_step_on_fleet_updates(reserved_workflow, postgres_store):
     web, robot, url, item, _ = reserved_workflow
-    capabilities = "/api/robot-agent/resources/capabilities/versions?binding_id=test-binding"
     skills = {"pick_cola": "拿可乐", "open_door": "开门"}
 
     async def report(available, waypoints):
         await robot.send(json.dumps({"type": "readiness", "brain_skills": available, "waypoint_names": waypoints}))
 
-    (await web.post(capabilities, json={"entries": skills, "base_version": 1, "source_refs": ["TEST"]})).raise_for_status()
+    (await web.post("/api/robot-agent/skills", json={"skill_id": "open_door", "name": "开门"})).raise_for_status()
     await report(list(skills), ["冰箱"])
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(channel="msedge")
@@ -221,8 +220,7 @@ async def test_saved_workflows_recheck_each_step_on_fleet_updates(reserved_workf
             await expect(use).to_be_enabled()
 
             # Removing the registration must also invalidate the step and preserve its original ID.
-            (await web.post(capabilities, json={"entries": {"open_door": "开门"}, "base_version": 2,
-                                                "source_refs": ["TEST"]})).raise_for_status()
+            (await web.delete("/api/robot-agent/skills/pick_cola")).raise_for_status()
             await expect(cola).to_contain_text("pick_cola")
             await expect(use).to_be_disabled()
             await expect(other).to_be_enabled()
@@ -633,8 +631,8 @@ async def test_workflow_editor_persists_scoped_steps_without_dispatch(configurat
         await robot.recv()
         await robot.send(json.dumps({"type": "readiness", "map": "测试地图", "waypoint_names": ["冰箱", "研发桌一"],
                                      "brain_skills": ["pick_cola"], "busy": False, "nav_server_ready": True}))
-        response = await web.post("/api/robot-agent/resources/capabilities/versions?binding_id=test-binding",
-                                  json={"entries": {"pick_cola": "拿一罐可乐"}, "base_version": 0, "source_refs": ["TEST"]})
+        response = await web.post("/api/robot-agent/skills",
+                                  json={"skill_id": "pick_cola", "name": "拿一罐可乐"})
         assert response.status_code == 201
         url = "/api/robot-agent/robots/test-binding/workflows"
         async with asyncio.timeout(5):

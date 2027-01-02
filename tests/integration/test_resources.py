@@ -48,7 +48,7 @@ def live_resources(store, **options):
 async def test_readiness_not_refreshed_by_unrelated_telemetry(postgres_store):
     resources, session = live_resources(postgres_store)
     await resources.put(ADMIN, "test-binding", "environment", {"table": "test table"}, ("test-survey",))
-    await resources.put(ADMIN, "test-binding", "capability", {"pick": "test pick skill"}, ("test-preset",))
+    await resources.create_skill(ADMIN, "pick", "test pick skill")
     stale = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     fresh = datetime.now(timezone.utc).isoformat()
     observations = {"connected": {"value": True, "received_at": fresh, "connection_generation": 1},

@@ -62,10 +62,13 @@ def create_platform():
                 await resources.put(admin, binding, "environment", {
                     "前台": "模拟办公区前台", "充电点": "模拟充电站", "冰箱旁": "模拟办公区冰箱取水处",
                 }, ("local-simulator-map",))
-            if not await resources.read(admin, "capability"):
-                await resources.put(admin, binding, "capability", {
-                    "sim-pick": "模拟抓取演示", "take-bottled-water": "在冰箱旁拿取一瓶瓶装水（模拟技能，须先到达冰箱旁）",
-                }, ("local-simulator-skills",))
+            existing_skills = {item.skill_id for item in await resources.list_skills(admin)}
+            for skill_id, name in (
+                ("sim-pick", "模拟抓取演示"),
+                ("take-bottled-water", "在冰箱旁拿取一瓶瓶装水（模拟技能，须先到达冰箱旁）"),
+            ):
+                if skill_id not in existing_skills:
+                    await resources.create_skill(admin, skill_id, name)
             voice = VoiceService(inputs=app.state.inputs, output=VoiceOutput(None), allow_woken_audio=True,
                                  max_audio_bytes=app.state.limits["max_audio_bytes"], duplicate_policy="per_turn")
             # build_app owns the one Runtime, recovery pass and native execution lock.

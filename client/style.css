@@ -784,3 +784,6 @@ body.chat-open main > header, body.chat-open main > section:not(#conversation) {
   .composer-actions > small { flex-basis: 100%; }
   .composer-actions button { min-height: 44px; }
 }
+
+.skill-checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; cursor: pointer; }
+.skill-checkbox-row input[type="checkbox"] { width: auto; margin: 0; }

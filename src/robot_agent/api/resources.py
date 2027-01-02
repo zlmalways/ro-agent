@@ -45,9 +45,20 @@ class RobotApprovalInput(BaseModel):
     expected_version: int = Field(strict=True, ge=1)
 
 
-class VlaSkillSettingInput(BaseModel):
+class SkillCreateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    keep_grippers_on_ready: StrictBool
+    skill_id: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    keep_grippers_on_ready: StrictBool = False
+
+
+class SkillUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    keep_grippers_on_ready: StrictBool = False
+    expected_version: int = Field(strict=True, ge=1)
 
 
 async def web_context(request):
@@ -63,9 +74,9 @@ async def web_context(request):
 
 
 def resource_kind(kind):
-    if kind not in {"capabilities", "environment"}:
+    if kind != "environment":
         raise HTTPException(404, "RESOURCE_KIND_NOT_FOUND")
-    return "capability" if kind == "capabilities" else kind
+    return kind
 
 
 @router.post("/api/robot-agent/resources/{kind}/versions", status_code=201)
@@ -230,15 +241,63 @@ async def set_robot_approval(binding_id: str, body: RobotApprovalInput, request:
         raise HTTPException(422, str(exc)) from None
 
 
-@router.put("/api/robot-agent/robots/{binding_id}/vla-skills/{skill_id}/settings")
-async def set_vla_skill_setting(binding_id: str, skill_id: str, body: VlaSkillSettingInput, request: Request):
+@router.get("/api/robot-agent/skills")
+async def list_skills(request: Request):
+    context = await web_context(request)
+    if request.app.state.resources is None:
+        raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+    return [asdict(row) for row in await request.app.state.resources.list_skills(context)]
+
+
+@router.post("/api/robot-agent/skills", status_code=201)
+async def create_skill(body: SkillCreateInput, request: Request):
     context = await web_context(request)
     try:
         if request.app.state.resources is None:
-            raise DependencyUnavailable("RESOURCES_UNAVAILABLE")
-        return await request.app.state.resources.set_vla_skill_setting(
-            context, binding_id, skill_id, body.keep_grippers_on_ready)
+            raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+        return asdict(await request.app.state.resources.create_skill(
+            context, body.skill_id, body.name,
+            description=body.description, keep_grippers_on_ready=body.keep_grippers_on_ready))
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.put("/api/robot-agent/skills/{skill_id}")
+async def update_skill(skill_id: str, body: SkillUpdateInput, request: Request):
+    context = await web_context(request)
+    try:
+        if request.app.state.resources is None:
+            raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+        return asdict(await request.app.state.resources.update_skill(
+            context, skill_id, name=body.name, description=body.description,
+            keep_grippers_on_ready=body.keep_grippers_on_ready, expected_version=body.expected_version))
+    except NotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except PlanError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.delete("/api/robot-agent/skills/{skill_id}")
+async def delete_skill(skill_id: str, request: Request, expected_version: int | None = None):
+    context = await web_context(request)
+    try:
+        if request.app.state.resources is None:
+            raise HTTPException(503, "RESOURCES_UNAVAILABLE")
+        return await request.app.state.resources.delete_skill(
+            context, skill_id, expected_version=expected_version)
+    except NotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
     except PlanError as exc:
         raise HTTPException(422, str(exc)) from None

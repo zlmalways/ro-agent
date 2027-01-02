@@ -25,19 +25,6 @@ from robot_agent.domain.transitions import (
 )
 
 
-def _keep_grippers_on_ready(binding, skill_id):
-    if not isinstance(binding, dict) or not isinstance(skill_id, str) or not skill_id:
-        return False
-    settings = binding.get("vla_skill_settings")
-    if isinstance(settings, str):
-        try:
-            settings = json.loads(settings)
-        except ValueError:
-            return False
-    entry = settings.get(skill_id) if isinstance(settings, dict) else None
-    return isinstance(entry, dict) and entry.get("keep_grippers_on_ready") is True
-
-
 def step_description(action, args, labels):
     if action == "move_to":
         if args.get("motion") == ROTATE_CLOCKWISE_90:
@@ -1353,8 +1340,10 @@ class TaskService:
             await self._abandon_task(tx, task, "COMMAND_CONNECTION_LOST")
             return
         wire_args = dict(prepared.command.wire_args)
-        if prepared.command.wire_skill == "vla_skill" and _keep_grippers_on_ready(binding, wire_args.get("skill_id")):
-            wire_args["keep_grippers_on_ready"] = True
+        if prepared.command.wire_skill == "vla_skill":
+            skill = await tx.get_skill(task.customer_id, wire_args.get("skill_id") or "")
+            if skill and skill.get("keep_grippers_on_ready") is True:
+                wire_args["keep_grippers_on_ready"] = True
         command = replace(prepared.command, wire_args=wire_args, dispatch_state="DISPATCHING",
                           owner_run_id=self.ownership.run_id, dispatch_started_at=datetime.now(timezone.utc))
         running = replace(prepared.task, commands=task.commands + (command,),

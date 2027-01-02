@@ -28,6 +28,7 @@ async def fleet(postgres_store):
                           connected_robots=robot.connected_robots, reported_state=robot.reported_state)
     service.resources, service.robot = resources, robot
     bindings, sessions, frames = {}, {}, {}
+    seeded_customers = set()
     for label, customer, identifier in [('A', USER.customer_id, 'test-binding'),
                                         ('B', USER.customer_id, 'binding-b'),
                                         ('C', 'other-customer', 'binding-c')]:
@@ -39,7 +40,9 @@ async def fleet(postgres_store):
             await tx.provision_binding(binding)
         admin = replace(ADMIN, customer_id=customer)
         await resources.put(admin, identifier, 'environment', {'test-table': '桌边 ' + label}, ('fixture:map',))
-        await resources.put(admin, identifier, 'capability', {'test-pick': '拿水 ' + label}, ('fixture:skill',))
+        if customer not in seeded_customers:
+            await resources.create_skill(admin, 'test-pick', '拿水')
+            seeded_customers.add(customer)
         bindings[label], frames[label] = binding, []
 
     async def connect(label):
@@ -77,7 +80,7 @@ async def test_manual_choice_plans_for_busy_b_without_claiming_it(fleet, postgre
         read_all.assert_not_awaited()
         snapshot = plan.await_args.args[-1]
         assert snapshot.environment_labels == {'test-table': '桌边 B'}
-        assert snapshot.capability_labels == {'test-pick': '拿水 B'}
+        assert snapshot.capability_labels == {'test-pick': '拿水'}
     assert second.state == 'WAITING_APPROVAL' and second.allocation_robot_binding_id is None
     assert second.plan_robot_binding_id == second.requested_robot_binding_id == 'binding-b'
     assert await postgres_store.pool.fetchval('SELECT task_id FROM ra_execution_guard') == first.turn_id
@@ -165,7 +168,7 @@ async def test_offline_registration_and_other_customer_not_candidates(fleet):
     details = await resources.online_robot_details(USER)
     assert [s.robot_binding_id for s in details] == ['test-binding']
     assert details[0].environment_labels == {'test-table': '桌边 A'}
-    assert details[0].capability_labels == {'test-pick': '拿水 A'}
+    assert details[0].capability_labels == {'test-pick': '拿水'}
     assert (await resources.snapshot(USER, 'binding-b')).robot_binding_id == 'binding-b'
     with pytest.raises(DependencyUnavailable):
         await resources.snapshot(USER, 'binding-c')

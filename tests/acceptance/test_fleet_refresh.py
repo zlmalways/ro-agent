@@ -346,8 +346,8 @@ async def test_removed_selected_action_falls_back_to_remaining_action(configurat
     configuration["policy"]["actions"]["test-customer"]["vla_skill"] = "allow"
     async with fleet_page(configuration, postgres_store, tmp_path, skills=("move_to", "vla_skill")) as (_, _, web, ws, page):
         res = await web.post(
-            "/api/robot-agent/resources/capabilities/versions?binding_id=test-binding",
-            json={"entries": {"grasp": "抓取"}, "source_refs": ["ref"], "base_version": 0},
+            "/api/robot-agent/skills",
+            json={"skill_id": "grasp", "name": "抓取"},
         )
         assert res.status_code == 201
         await ws.send(json.dumps({"type": "readiness", "busy": False, "brain_skills": ["grasp"]}))

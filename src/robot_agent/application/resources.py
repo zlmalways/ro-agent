@@ -10,7 +10,7 @@ from robot_agent.domain.models import ConflictError, ContextSnapshot, Dependency
 from robot_agent.domain.models import CandidatePlan, CandidateStep
 from robot_agent.domain.validation import ROBOT_ACTION_CATALOG, validate_plan
 from robot_agent.ports import ConnectedRobots
-from robot_agent.domain.models import RobotApprovalSettings, RobotDetail, RobotSummary
+from robot_agent.domain.models import RobotApprovalSettings, RobotDetail, RobotSummary, SkillRecord
 from robot_agent.domain.robot_report import REPORT_FIELDS, RobotReportError, brain_skill_id, validate_report_value
 
 
@@ -88,32 +88,85 @@ class Resources:
         )
         return self._approval_settings(context, updated)
 
-    async def set_vla_skill_setting(self, context, binding_id, skill_id, keep_grippers_on_ready):
-        if context.actor_kind != "user" or "maintainer" not in context.roles:
-            raise PermissionError("ROBOT_SKILL_SETTINGS_DENIED")
-        if not isinstance(skill_id, str) or not skill_id.strip() or type(keep_grippers_on_ready) is not bool:
-            raise PlanError("INVALID_VLA_SKILL_SETTINGS")
+    @staticmethod
+    def _skill_record(row):
+        return SkillRecord(
+            customer_id=row["customer_id"],
+            skill_id=row["skill_id"],
+            name=row["name"],
+            description=row.get("description", ""),
+            keep_grippers_on_ready=bool(row.get("keep_grippers_on_ready", False)),
+            version=row["version"],
+            updated_by=row.get("updated_by", ""),
+            updated_at=row.get("updated_at"),
+        )
+
+    async def list_skills(self, context):
+        async with self.store.system_unit_of_work() as tx:
+            rows = await tx.list_skills(context.customer_id)
+        return [self._skill_record(row) for row in rows]
+
+    async def create_skill(self, context, skill_id, name, *, description="", keep_grippers_on_ready=False):
+        if "maintainer" not in context.roles:
+            raise PermissionError("SKILL_WRITE_DENIED")
+        if (not isinstance(skill_id, str) or not skill_id.strip()
+                or not isinstance(name, str) or not name.strip()
+                or not isinstance(description, str)
+                or type(keep_grippers_on_ready) is not bool):
+            raise PlanError("INVALID_SKILL")
+        skill_id = skill_id.strip()
+        name = name.strip()
+        description = description.strip()
+        async with self.store.system_unit_of_work() as tx:
+            created = await tx.create_skill(context, skill_id, name, description, keep_grippers_on_ready)
+        logging.getLogger(__name__).info(
+            "skill_created customer_id=%s actor_id=%s skill_id=%s keep_grippers_on_ready=%s",
+            context.customer_id, context.actor_id, skill_id, keep_grippers_on_ready,
+        )
+        return self._skill_record(created)
+
+    async def update_skill(self, context, skill_id, *, name, description="", keep_grippers_on_ready=False,
+                           expected_version):
+        if "maintainer" not in context.roles:
+            raise PermissionError("SKILL_WRITE_DENIED")
+        if (not isinstance(skill_id, str) or not skill_id.strip()
+                or not isinstance(name, str) or not name.strip()
+                or not isinstance(description, str)
+                or type(keep_grippers_on_ready) is not bool
+                or type(expected_version) is not int or expected_version < 1):
+            raise PlanError("INVALID_SKILL")
+        skill_id = skill_id.strip()
+        name = name.strip()
+        description = description.strip()
+        async with self.store.system_unit_of_work() as tx:
+            updated = await tx.update_skill(
+                context, skill_id, name, description, keep_grippers_on_ready, expected_version)
+        logging.getLogger(__name__).info(
+            "skill_updated customer_id=%s actor_id=%s skill_id=%s keep_grippers_on_ready=%s version=%s",
+            context.customer_id, context.actor_id, skill_id, keep_grippers_on_ready, updated["version"],
+        )
+        return self._skill_record(updated)
+
+    async def delete_skill(self, context, skill_id, *, expected_version=None):
+        if "maintainer" not in context.roles:
+            raise PermissionError("SKILL_WRITE_DENIED")
+        if not isinstance(skill_id, str) or not skill_id.strip():
+            raise PlanError("INVALID_SKILL")
+        if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
+            raise PlanError("INVALID_SKILL")
         skill_id = skill_id.strip()
         async with self.store.system_unit_of_work() as tx:
-            binding = await tx.get_binding(context.customer_id, binding_id)
-            if binding is None:
-                raise PermissionError("RESOURCE_BINDING_DENIED")
-            updated = await tx.set_vla_skill_setting(context, binding_id, skill_id, keep_grippers_on_ready)
+            deleted = await tx.delete_skill(context, skill_id, expected_version)
         logging.getLogger(__name__).info(
-            "robot_vla_skill_setting_changed customer_id=%s binding_id=%s actor_id=%s skill_id=%s keep_grippers_on_ready=%s",
-            context.customer_id, binding_id, context.actor_id, skill_id, keep_grippers_on_ready,
+            "skill_deleted customer_id=%s actor_id=%s skill_id=%s",
+            context.customer_id, context.actor_id, skill_id,
         )
-        return {
-            "binding_id": binding_id,
-            "skill_id": skill_id,
-            "keep_grippers_on_ready": keep_grippers_on_ready,
-            "vla_skill_settings": dict(updated.get("vla_skill_settings") or {}),
-        }
+        return {"skill_id": skill_id, "deleted": deleted}
 
     async def put(self, context, binding_id, kind, entries, source_refs, *, base_version=None):
         if "maintainer" not in context.roles:
             raise PermissionError("RESOURCE_WRITE_DENIED")
-        if kind not in {"environment", "capability"} or not isinstance(entries, dict) or not entries or len(entries) > self.max_entries:
+        if kind != "environment" or not isinstance(entries, dict) or not entries or len(entries) > self.max_entries:
             raise PlanError("invalid resource entries")
         if any(not isinstance(key, str) or not key or not isinstance(value, str) or not value.strip()
                for key, value in entries.items()) or not source_refs or any(not isinstance(ref, str) or not ref for ref in source_refs):
@@ -209,7 +262,7 @@ class Resources:
             return {}
         return self.reported_state(context.customer_id, binding["binding_id"], binding["connection_generation"])
 
-    async def _snapshot(self, context, binding, environment, capability, *, observations=None):
+    async def _snapshot(self, context, binding, environment, skills_catalog, *, observations=None):
         generation = binding["connection_generation"]
         if observations is None:
             observations = self._current_report(context, binding)
@@ -246,11 +299,13 @@ class Resources:
             for name in names or ():
                 if isinstance(name, str) and name in environment["entries"]:
                     waypoints[name] = f"environment:{binding['binding_id']}:{environment['revision']}:{name}"
-        if capability:
+        skills_by_id = {row["skill_id"]: row for row in (skills_catalog or ())}
+        if skills_by_id:
             for item in fresh("brain_skills") or ():
                 identifier = brain_skill_id(item)
-                if isinstance(identifier, str) and identifier in capability["entries"]:
-                    skill_refs[identifier] = f"capability:{binding['binding_id']}:{capability['revision']}:{identifier}"
+                skill = skills_by_id.get(identifier)
+                if isinstance(identifier, str) and skill is not None:
+                    skill_refs[identifier] = f"skill:{context.customer_id}:{identifier}"
         readiness = {field: fresh(field) for field in ("nav_server_ready", "brain_server_ready", "brain_engine", "busy")
                      if fresh(field) is not None}
         deadline_fields = tuple(readiness) + ("waypoint_names", "brain_skills")
@@ -258,16 +313,17 @@ class Resources:
             deadline_fields += ("map",)
         deadlines = [datetime.fromisoformat(observations[field]["received_at"]) + timedelta(seconds=self.freshness_seconds)
                      for field in deadline_fields if fresh(field) is not None]
+        capability_labels = {row["skill_id"]: row["name"] for row in (skills_catalog or ())}
         return ContextSnapshot(context.customer_id, binding["binding_id"], generation, skills, waypoints, skill_refs,
                                readiness, str(uuid4()), frozenset(binding["allowed_capabilities"]), observations,
-                               capability["entries"] if capability else {}, environment_labels, binding["version"],
+                               capability_labels, environment_labels, binding["version"],
                                min(deadlines) if deadlines else None,
                                captured_at=now.isoformat(), freshness_seconds=self.freshness_seconds)
 
     async def snapshot_for_binding(self, tx, context, binding):
         environment = await tx.current_resource(context.customer_id, binding["binding_id"], "environment")
-        capability = await tx.current_resource(context.customer_id, binding["binding_id"], "capability")
-        return await self._snapshot(context, binding, environment, capability)
+        skills_catalog = await tx.list_skills(context.customer_id)
+        return await self._snapshot(context, binding, environment, skills_catalog)
 
     async def robot_workflows(self, context, binding_id):
         async with self.store.system_unit_of_work() as tx:
@@ -331,7 +387,23 @@ class Resources:
     async def _robot_detail(self, tx, context, binding):
         binding_id = binding["binding_id"]
         environment = await tx.current_resource(context.customer_id, binding_id, "environment")
-        capability = await tx.current_resource(context.customer_id, binding_id, "capability")
+        skills_catalog = await tx.list_skills(context.customer_id)
+        capability = (
+            {
+                "entries": {row["skill_id"]: row["name"] for row in skills_catalog},
+                "skills": [
+                    {
+                        "skill_id": row["skill_id"],
+                        "name": row["name"],
+                        "description": row.get("description", ""),
+                        "keep_grippers_on_ready": bool(row.get("keep_grippers_on_ready", False)),
+                        "version": row["version"],
+                    }
+                    for row in skills_catalog
+                ],
+            }
+            if skills_catalog else None
+        )
         issues = []
         if not binding["enabled"]:
             issues.append("DISABLED")
@@ -349,7 +421,7 @@ class Resources:
         if connected and self._report_expired(observations, binding["connection_generation"], datetime.now(timezone.utc)):
             connected = False
         try:
-            snapshot = await self._snapshot(context, binding, environment, capability, observations=observations)
+            snapshot = await self._snapshot(context, binding, environment, skills_catalog, observations=observations)
             last_report = {key: value for key, value in snapshot.readiness_evidence.items() if key in REPORT_FIELDS}
         except RobotReportError:
             issues.append("REPORT_INVALID")
@@ -360,5 +432,4 @@ class Resources:
         summary = RobotSummary(binding_id, binding["wire_robot_id"], binding["enabled"], connected,
                                binding["isolation_reason"], binding["connection_generation"], tuple(issues))
         return RobotDetail(summary, snapshot, last_report, environment, capability,
-                           self._approval_settings(context, binding),
-                           dict(binding.get("vla_skill_settings") or {}))
+                           self._approval_settings(context, binding))

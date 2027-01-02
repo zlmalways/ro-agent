@@ -151,6 +151,12 @@ class MemoryTestStore:
                     "approval_bypass": False, "approval_bypass_version": 0}
         return None
 
+    async def list_skills(self, customer_id):
+        return []
+
+    async def get_skill(self, customer_id, skill_id):
+        return None
+
     async def record_diagnostic(self, binding, generation, event_id, frame):
         pass
 

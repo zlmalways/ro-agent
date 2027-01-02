@@ -368,6 +368,18 @@ class RobotApprovalSettings:
 
 
 @dataclass(frozen=True)
+class SkillRecord:
+    customer_id: str
+    skill_id: str
+    name: str
+    description: str = ""
+    keep_grippers_on_ready: bool = False
+    version: int = 1
+    updated_by: str = ""
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class RobotDetail:
     robot: RobotSummary
     snapshot: ContextSnapshot | None
@@ -375,4 +387,3 @@ class RobotDetail:
     environment: Mapping[str, Any] | None
     capability: Mapping[str, Any] | None
     approval_settings: RobotApprovalSettings | None = None
-    vla_skill_settings: Mapping[str, Any] = field(default_factory=dict)

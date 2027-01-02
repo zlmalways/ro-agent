@@ -11,7 +11,7 @@
     <button id="sidebar-new" class="rail-new">＋ 新任务</button>
     <div class="rail-caption">机器人工作台</div>
     <nav aria-label="工作台导航">
-      <a href="#home">首页</a><a href="#tasks">任务</a><a href="#robots">舰队</a><a href="#settings">设置</a>
+      <a href="#home">首页</a><a href="#tasks">任务</a><a href="#robots">舰队</a><a href="#skills">技能</a><a href="#settings">设置</a>
     </nav>
     <div class="thread-section"><div class="rail-caption">最近对话</div><div id="thread-history"></div></div>
     <p id="connection-status" role="status">尚未连接</p>
@@ -83,36 +83,54 @@
           <p id="robot-approval-effect" class="tile-sub">计划生成后，需要人工批准才会执行。</p>
           <p id="robot-approval-feedback" class="tile-sub" role="status" aria-live="polite"></p>
         </section>
-        <section id="robot-vla-skills" class="setting-tile clickable" role="button" tabindex="0" aria-haspopup="dialog" aria-labelledby="robot-vla-skills-title" hidden>
+        <section id="robot-vla-skills" class="setting-tile clickable" role="button" tabindex="0" aria-labelledby="robot-vla-skills-title" hidden>
           <div class="tile-head">
-            <div class="tile-title"><h3 id="robot-vla-skills-title">回 ready 夹爪保持</h3><span id="robot-vla-skills-badge" class="tile-badge">默认重置</span></div>
-            <span class="tile-link">配置 ›</span>
+            <div class="tile-title"><h3 id="robot-vla-skills-title">回 ready 夹爪保持</h3><span id="robot-vla-skills-badge" class="tile-badge">继承总表</span></div>
+            <span class="tile-link">去技能库 ›</span>
           </div>
           <div id="robot-vla-skills-chips" class="chip-row"></div>
         </section>
       </div>
-      <dialog id="robot-vla-skills-dialog" class="vla-skills-dialog" aria-labelledby="robot-vla-skills-dialog-title">
-        <div class="dlg-head">
-          <div>
-            <h2 id="robot-vla-skills-dialog-title">回 ready 夹爪保持</h2>
-            <p class="hint">开启后，执行该技能回 ready 及等待首段动作期间保持当前夹爪闭合程度，直到模型输出首段动作再接管。</p>
-          </div>
-          <button id="robot-vla-skills-close" type="button" class="quiet">关闭</button>
-        </div>
-        <div class="dlg-tools">
-          <input id="robot-vla-skills-search" class="dlg-search" type="search" placeholder="搜索技能中文名或 skill_id…">
-          <div class="seg" role="group" aria-label="筛选技能">
-            <button id="robot-vla-skills-filter-all" type="button" aria-pressed="true">全部</button>
-            <button id="robot-vla-skills-filter-on" type="button" aria-pressed="false">已开启</button>
-          </div>
-        </div>
-        <div id="robot-vla-skills-list" class="dlg-list"></div>
-        <div class="dlg-foot">
-          <span id="robot-vla-skills-feedback" role="status" aria-live="polite">点击开关立即保存</span>
-          <button id="robot-vla-skills-done" type="button">完成</button>
-        </div>
-      </dialog>
       <p id="robot-status" role="status">请先设置访问凭据。</p><dl id="robot-fields"></dl></div></section>
+    <section id="skills" hidden><div class="card">
+      <div class="heading">
+        <h2>平台技能库</h2>
+        <div class="history-tools">
+          <button id="skills-refresh" type="button" class="quiet">刷新</button>
+          <button id="skills-new" type="button">＋ 新建技能</button>
+        </div>
+      </div>
+      <p class="hint">平台统一登记 VLA 技能与执行属性；每台机器人上报技能后自动取交集并继承这里的配置。</p>
+      <div class="dlg-tools">
+        <input id="skills-search" class="dlg-search" type="search" placeholder="搜索技能中文名、skill_id 或备注…">
+        <div class="seg" role="group" aria-label="筛选技能">
+          <button id="skills-filter-all" type="button" aria-pressed="true">全部</button>
+          <button id="skills-filter-on" type="button" aria-pressed="false">保持夹爪</button>
+        </div>
+      </div>
+      <p id="skills-status" class="hint" role="status" aria-live="polite">请先设置访问凭据。</p>
+      <div id="skills-list" class="dlg-list"></div>
+      <dialog id="skill-editor" class="vla-skills-dialog" aria-labelledby="skill-editor-title">
+        <form id="skill-form">
+          <div class="dlg-head">
+            <div>
+              <h2 id="skill-editor-title">新建技能</h2>
+              <p class="hint">登记平台认可的 VLA 技能，全队机器人统一继承这里的配置。</p>
+            </div>
+            <button id="skill-editor-close" type="button" class="quiet">关闭</button>
+          </div>
+          <label>技能编号（skill_id）<input id="skill-id-input" autocomplete="off" maxlength="120" placeholder="例如：handover_lollipop" required></label>
+          <label>中文名称<input id="skill-name-input" autocomplete="off" maxlength="120" placeholder="例如：把棒棒糖递给人" required></label>
+          <label>备注说明（可选）<input id="skill-desc-input" autocomplete="off" maxlength="500" placeholder="例如：手里已有物品时使用"></label>
+          <label class="skill-checkbox-row"><input id="skill-keep-grippers-input" type="checkbox"><span>回 ready 及等待首段动作期间保持当前夹爪闭合程度</span></label>
+          <p id="skill-editor-status" class="hint" role="status" aria-live="polite"></p>
+          <div class="dlg-foot">
+            <button id="skill-editor-cancel" type="button" class="quiet">取消</button>
+            <button id="skill-editor-save" type="submit">保存</button>
+          </div>
+        </form>
+      </dialog>
+    </div></section>
     <section id="settings" hidden><form id="settings-form" class="card"><h2>连接工作台</h2>
       <label>访问凭据<input id="credential" type="password" autocomplete="off" spellcheck="false"></label>
       <p class="hint">凭据仅在当前页面使用。刷新页面后需重新输入。</p>

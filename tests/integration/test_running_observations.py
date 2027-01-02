@@ -48,13 +48,13 @@ async def test_failure_preserves_robot_message(fleet, postgres_store, detail, co
     error = original.error
     assert error["code"] == "ACTION_FAILED" and error["command_id"] == second
     assert error["robot_id"] == "test-robot" and error["skill_id"] == "test-pick"
-    assert error["action_description"] == "调用技能：拿水 A"
+    assert error["action_description"] == "调用技能：拿水"
     assert error["elapsed_ms"] >= 0
     assert original.allocation_robot_binding_id is None
     if detail and detail.strip():
         assert error["message"] == detail
         assert all(detail not in msg["content"] for msg in original.messages)
-        assert any("「调用技能：拿水 A」执行失败。" in msg["content"] for msg in original.messages)
+        assert any("「调用技能：拿水」执行失败。" in msg["content"] for msg in original.messages)
     else:
         assert error["message"] == "机器人报告本条动作执行失败。"
     assert error.get("robot_error_code") == code

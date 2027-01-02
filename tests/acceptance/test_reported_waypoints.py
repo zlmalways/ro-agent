@@ -79,10 +79,12 @@ async def test_reported_waypoints_in_web_and_planning(configuration, postgres_st
                 await asyncio.sleep(0.01)
 
         assert set((await snapshot())["waypoints"]) == ({"门口"} if enabled else set())
-        for kind, entries in [("environment", {"仅登记": "仅登记"}), ("capabilities", {"拿水": "已登记技能"})]:
-            res = await web.post(f"/api/robot-agent/resources/{kind}/versions",
-                                 json={"entries": entries, "base_version": 0, "source_refs": ["test"]})
-            res.raise_for_status()
+        res = await web.post("/api/robot-agent/resources/environment/versions",
+                             json={"entries": {"仅登记": "仅登记"}, "base_version": 0, "source_refs": ["test"]})
+        res.raise_for_status()
+        res = await web.post("/api/robot-agent/skills",
+                             json={"skill_id": "拿水", "name": "已登记技能"})
+        res.raise_for_status()
 
         shown = await snapshot()
         assert set(shown["waypoints"]) == ({"门口"} if enabled else set())
